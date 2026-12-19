@@ -1,0 +1,107 @@
+﻿{
+    "FileVersion":  3,
+    "EngineAssociation":  "5.9",
+    "Category":  "",
+    "Description":  "Rene\u0027s new game (working name TreeWorld, renameable). Tree port: Unreal MCP on 8123.",
+    "Plugins":  [
+                    {
+                        "Name":  "ModelingToolsEditorMode",
+                        "Enabled":  true,
+                        "TargetAllowList":  [
+                                                "Editor"
+                                            ]
+                    },
+                    {
+                        "Name":  "GameplayStateTree",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ControlRig",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "FullBodyIK",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ModelContextProtocol",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "AllToolsets",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "PythonScriptPlugin",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "EditorScriptingUtilities",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "Water",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "TreeBridge",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "TreeCombat",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ChaosVehiclesPlugin",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "GeometryCollectionPlugin",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ChaosCaching",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "MediaPlate",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "AnimationWarping",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "AnimationLocomotionLibrary",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "AudioModulation",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "GameplayAbilities",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "RigLogic",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "Bridge",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "AnimToTexture",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "Traffic",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ChaosCarGlass",
+                        "Enabled":  true
+                    }
+                ]
+}
