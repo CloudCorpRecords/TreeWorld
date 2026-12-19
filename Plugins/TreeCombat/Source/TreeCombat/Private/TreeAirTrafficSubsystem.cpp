@@ -64,9 +64,10 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 		return;
 	}
 
-	if (!CrashExplosionFX)
+	if (!bTriedLoadExplosionFX)
 	{
-		CrashExplosionFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/Granade_Impact/Fx_Granader_Impact_01.Fx_Granader_Impact_01"));
+		bTriedLoadExplosionFX = true;
+		CrashExplosionFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/For_Games/Impact_Fx_Only/Fx_Bullet_Wall_Impact.Fx_Bullet_Wall_Impact"));
 	}
 
 	FlightAgents.RemoveAll([](const FTreeFlightAgent& A) { return !A.Actor.IsValid(); });
@@ -83,13 +84,16 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 		const FString ObjName = Actor->GetName().ToLower();
 		const FString Combined = ClassName + TEXT(" ") + ObjName;
 
-		if (Combined.Contains(TEXT("blockingvolume")) || Combined.Contains(TEXT("companion")) || Combined.Contains(TEXT("water_plane")))
+		if (Combined.Contains(TEXT("blockingvolume")) || Combined.Contains(TEXT("companion")) || Combined.Contains(TEXT("water_plane"))
+			|| Combined.Contains(TEXT("hlod")) || Combined.Contains(TEXT("citysample")) || Combined.Contains(TEXT("building"))
+			|| Combined.Contains(TEXT("landscape")) || Combined.Contains(TEXT("worldpartition")))
 		{
 			continue;
 		}
 
-		bool bIsJet = Combined.Contains(TEXT("f15")) || Combined.Contains(TEXT("fighter")) || Combined.Contains(TEXT("uav_plane"));
-		bool bIsHeli = Combined.Contains(TEXT("ka52")) || Combined.Contains(TEXT("heli"));
+		bool bIsJet = Combined.Contains(TEXT("f15e")) || Combined.Contains(TEXT("f_15")) || Combined.Contains(TEXT("f-15"))
+			|| Combined.Contains(TEXT("fighter")) || Combined.Contains(TEXT("uav_plane"));
+		bool bIsHeli = Combined.Contains(TEXT("ka52")) || Combined.Contains(TEXT("ka_52")) || Combined.Contains(TEXT("heli"));
 
 		if (!bIsJet && !bIsHeli)
 		{
@@ -182,7 +186,7 @@ void UTreeAirTrafficSubsystem::Tick(float DeltaTime)
 	if (ScanTimer <= 0.0f)
 	{
 		ScanForAirVehicles();
-		ScanTimer = 2.0f;
+		ScanTimer = (FlightAgents.Num() > 0) ? 8.0f : 2.5f;
 	}
 
 	UWorld* World = GetWorld();

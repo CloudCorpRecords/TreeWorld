@@ -1,4 +1,6 @@
 #include "Modules/ModuleManager.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/CoreDelegates.h"
 #include "MoviePlayer.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectBaseUtility.h"
@@ -221,6 +223,7 @@ public:
 	virtual void StartupModule() override
 	{
 		PreLoadMapHandle = FCoreUObjectDelegates::PreLoadMap.AddRaw(this, &FTreeCombatModule::OnPreLoadMap);
+		PostEngineInitHandle = FCoreDelegates::OnPostEngineInit.AddRaw(this, &FTreeCombatModule::ApplyRuntimeStabilityCVars);
 	}
 
 	virtual void ShutdownModule() override
@@ -230,13 +233,44 @@ public:
 			FCoreUObjectDelegates::PreLoadMap.Remove(PreLoadMapHandle);
 			PreLoadMapHandle.Reset();
 		}
+		if (PostEngineInitHandle.IsValid())
+		{
+			FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitHandle);
+			PostEngineInitHandle.Reset();
+		}
 	}
 
 private:
 	FDelegateHandle PreLoadMapHandle;
+	FDelegateHandle PostEngineInitHandle;
+
+	void ApplyRuntimeStabilityCVars()
+	{
+		auto SetIntCVar = [](const TCHAR* Name, int32 Value) -> bool
+		{
+			if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+			{
+				Var->Set(Value, ECVF_SetByCode);
+				return true;
+			}
+			return false;
+		};
+
+		int32 Applied = 0;
+		Applied += SetIntCVar(TEXT("fx.Niagara.SystemSimulation.AllowASync"), 0) ? 1 : 0;
+		Applied += SetIntCVar(TEXT("fx.Niagara.SystemSimulation.ConcurrentGPUTickInit"), 0) ? 1 : 0;
+		Applied += SetIntCVar(TEXT("fx.Niagara.SystemSimulation.TickTaskAllowFrameOverlap"), 0) ? 1 : 0;
+		Applied += SetIntCVar(TEXT("fx.Niagara.SystemSimulation.TickTaskShouldWait"), 1) ? 1 : 0;
+		Applied += SetIntCVar(TEXT("fx.Niagara.WaitOnPreGC"), 1) ? 1 : 0;
+		Applied += SetIntCVar(TEXT("FX.NiagaraComponentPool.Enable"), 0) ? 1 : 0;
+
+		UE_LOG(LogTemp, Log, TEXT("TreeCombat: Applied %d/6 runtime Niagara stability CVars (sync sim, no frame overlap, no pool)."), Applied);
+	}
 
 	void OnPreLoadMap(const FString& MapName)
 	{
+		ApplyRuntimeStabilityCVars();
+
 		if (IsRunningDedicatedServer() || !IsMoviePlayerEnabled())
 		{
 			return;

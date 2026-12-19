@@ -48,11 +48,7 @@ void ATreeFragGrenade::BeginPlay()
 {
 	Super::BeginPlay();
 
-	ExplosionFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/Granade_Impact/Fx_Granader_Impact_01.Fx_Granader_Impact_01"));
-	if (!ExplosionFX)
-	{
-		ExplosionFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/For_Games/Impact_Fx_Only/Fx_Granader_Impact.Fx_Granader_Impact"));
-	}
+	ExplosionFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/For_Games/Impact_Fx_Only/Fx_Bullet_Wall_Impact.Fx_Bullet_Wall_Impact"));
 	ExplosionSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/AIvsAISystem/SFX/FirstPersonTemplateWeaponFire02.FirstPersonTemplateWeaponFire02"));
 }
 

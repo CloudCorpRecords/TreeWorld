@@ -66,5 +66,6 @@ private:
 	UPROPERTY()
 	TObjectPtr<UNiagaraSystem> CrashExplosionFX;
 
+	bool bTriedLoadExplosionFX = false;
 	float ScanTimer = 0.0f;
 };
