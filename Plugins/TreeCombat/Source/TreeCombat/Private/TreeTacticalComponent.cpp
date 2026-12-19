@@ -1,29 +1,35 @@
 #include "TreeTacticalComponent.h"
 #include "TreeTacticalHUDWidget.h"
 #include "TreeTitleIntroSubsystem.h"
+#include "TreeFragGrenade.h"
+#include "TreeAirTrafficSubsystem.h"
 
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
+#include "Components/DecalComponent.h"
 #include "Components/InputComponent.h"
+#include "Components/LineBatchComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/SpotLightComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/OverlapResult.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "Kismet/GameplayStatics.h"
-#include "Animation/AnimInstance.h"
-#include "Animation/AnimMontage.h"
-#include "Sound/SoundBase.h"
-#include "Widgets/SWeakWidget.h"
+#include "Materials/MaterialInterface.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
-#include "Materials/MaterialInterface.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
-#include "Components/LineBatchComponent.h"
-#include "Components/DecalComponent.h"
+#include "Sound/SoundBase.h"
+#include "Widgets/SWeakWidget.h"
 
 UTreeTacticalComponent::UTreeTacticalComponent()
 {
@@ -31,14 +37,39 @@ UTreeTacticalComponent::UTreeTacticalComponent()
 	PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
 }
 
+void UTreeTacticalComponent::InitWeaponSlots()
+{
+	if (WeaponSlots.Num() > 0) return;
+
+	FTreeWeaponSlotState Carbine;
+	Carbine.Name = TEXT("M4A1 CARBINE");
+	Carbine.MagSize = 30; Carbine.CurAmmo = 30; Carbine.ResAmmo = 150; Carbine.MaxRes = 240;
+	Carbine.FireRate = 0.125f; Carbine.ReloadTime = 1.85f; Carbine.BodyDmg = 35.0f; Carbine.bFullAuto = true;
+
+	FTreeWeaponSlotState Dmr;
+	Dmr.Name = TEXT("MK14 EBR DMR");
+	Dmr.MagSize = 15; Dmr.CurAmmo = 15; Dmr.ResAmmo = 90; Dmr.MaxRes = 150;
+	Dmr.FireRate = 0.25f; Dmr.ReloadTime = 2.0f; Dmr.BodyDmg = 55.0f; Dmr.bFullAuto = false;
+
+	FTreeWeaponSlotState Smg;
+	Smg.Name = TEXT("MP7 CQB SMG");
+	Smg.MagSize = 40; Smg.CurAmmo = 40; Smg.ResAmmo = 200; Smg.MaxRes = 320;
+	Smg.FireRate = 0.085f; Smg.ReloadTime = 1.35f; Smg.BodyDmg = 28.0f; Smg.bFullAuto = true;
+
+	WeaponSlots.Add(Carbine);
+	WeaponSlots.Add(Dmr);
+	WeaponSlots.Add(Smg);
+}
+
 void UTreeTacticalComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
+	InitWeaponSlots();
 	CurrentAmmo = MagazineSize;
+	FragGrenades = MaxFragGrenades;
 	OwnerChar = Cast<ACharacter>(GetOwner());
 
-	// Load existing TreeWorld weapon sound, montage, and clean impact VFX/decals (no BP_Bullet PointLights!)
 	FireSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/AIvsAISystem/SFX/FirstPersonTemplateWeaponFire02.FirstPersonTemplateWeaponFire02"));
 	FireMontage = LoadObject<UAnimMontage>(nullptr, TEXT("/Game/AIvsAISystem/DemoContent/FPS_Content/Animations/FirstPersonFire_Montage.FirstPersonFire_Montage"));
 	ImpactWallFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/For_Games/Impact_Fx_Only/Fx_Bullet_Wall_Impact.Fx_Bullet_Wall_Impact"));
@@ -57,7 +88,15 @@ void UTreeTacticalComponent::BeginPlay()
 
 void UTreeTacticalComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	// Cleanly remove any applied camera roll before teardown
+	if (bDrivingVehicle)
+	{
+		ExitVehicle();
+	}
+	if (VehicleCamera.IsValid())
+	{
+		VehicleCamera->Destroy();
+		VehicleCamera.Reset();
+	}
 	if (APlayerController* PC = CachedPC.Get())
 	{
 		if (!FMath::IsNearlyZero(LastAppliedRoll))
@@ -76,10 +115,7 @@ void UTreeTacticalComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 void UTreeTacticalComponent::CacheOwnerComponents()
 {
 	ACharacter* Char = OwnerChar.Get();
-	if (!Char)
-	{
-		return;
-	}
+	if (!Char) return;
 
 	if (UCapsuleComponent* Cap = Char->GetCapsuleComponent())
 	{
@@ -91,7 +127,6 @@ void UTreeTacticalComponent::CacheOwnerComponents()
 		StandWalkSpeed = FMath::Max(300.0f, Move->MaxWalkSpeed);
 		Move->NavAgentProps.bCanCrouch = true;
 	}
-	// Prevent the inherited 3rd-person CharacterMesh0 from ever clipping into the 1st-person camera
 	if (USkeletalMeshComponent* BaseMesh = Char->GetMesh())
 	{
 		BaseMesh->SetOwnerNoSee(true);
@@ -122,22 +157,29 @@ void UTreeTacticalComponent::CacheOwnerComponents()
 		}
 		else if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(C))
 		{
-			if (Name.Contains(TEXT("SK_Arms")))
-			{
-				ArmsMesh = Skel;
-			}
-			else if (Name.Contains(TEXT("SK_Gun")))
-			{
-				GunMesh = Skel;
-			}
-			else if (Name.Contains(TEXT("TW_ViewModel")))
-			{
-				ViewModelMesh = Skel;
-			}
-			else if (Name.Contains(TEXT("TW_Body")))
-			{
-				BodyMesh = Skel;
-			}
+			if (Name.Contains(TEXT("SK_Arms"))) ArmsMesh = Skel;
+			else if (Name.Contains(TEXT("SK_Gun"))) GunMesh = Skel;
+			else if (Name.Contains(TEXT("TW_ViewModel"))) ViewModelMesh = Skel;
+			else if (Name.Contains(TEXT("TW_Body"))) BodyMesh = Skel;
+		}
+	}
+
+	// Attach a dynamic Bodycam Tactical Weapon Flashlight to FPS_Camera (toggled with L)
+	if (!TacticalFlashlight && FPSCamera.IsValid())
+	{
+		TacticalFlashlight = NewObject<USpotLightComponent>(Char, TEXT("TreeBodycamFlashlight"));
+		if (TacticalFlashlight)
+		{
+			TacticalFlashlight->RegisterComponent();
+			TacticalFlashlight->AttachToComponent(FPSCamera.Get(), FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+			TacticalFlashlight->SetRelativeLocation(FVector(18.0f, 8.0f, -6.0f));
+			TacticalFlashlight->SetIntensity(38000.0f);
+			TacticalFlashlight->SetAttenuationRadius(3600.0f);
+			TacticalFlashlight->SetInnerConeAngle(14.0f);
+			TacticalFlashlight->SetOuterConeAngle(28.0f);
+			TacticalFlashlight->SetLightColor(FLinearColor(0.95f, 0.97f, 1.0f));
+			TacticalFlashlight->SetCastShadows(false); // Zero shadow perf hit
+			TacticalFlashlight->SetVisibility(false);
 		}
 	}
 
@@ -173,60 +215,58 @@ void UTreeTacticalComponent::CacheOwnerComponents()
 
 void UTreeTacticalComponent::TryBindInputs()
 {
-	if (bInputsBound)
-	{
-		return;
-	}
+	if (bInputsBound) return;
 
 	ACharacter* Char = OwnerChar.Get();
-	if (!Char)
-	{
-		return;
-	}
+	if (!Char) return;
 
 	APlayerController* PC = Cast<APlayerController>(Char->GetController());
-	if (!PC || !PC->IsLocalController() || !PC->InputComponent)
-	{
-		return;
-	}
+	if (!PC || !PC->IsLocalController() || !PC->InputComponent) return;
 
 	CachedPC = PC;
 	UInputComponent* IC = PC->InputComponent;
 
-	// Helper to bind key on PlayerController InputComponent (higher priority than Pawn)
 	auto BindKey = [&](const FKey& Key, EInputEvent Event, auto Func, bool bConsume)
 	{
 		FInputKeyBinding& Binding = IC->BindKey(Key, Event, this, Func);
 		Binding.bConsumeInput = bConsume;
 	};
 
-	// Firing (consumes LMB so legacy inaccurate FPS_Character / BP_TreeHero2 LMB traces do not double-fire)
+	// Firing & ADS
 	BindKey(EKeys::LeftMouseButton, IE_Pressed, &UTreeTacticalComponent::StartFire, true);
 	BindKey(EKeys::LeftMouseButton, IE_Released, &UTreeTacticalComponent::StopFire, true);
 	BindKey(EKeys::Gamepad_RightTrigger, IE_Pressed, &UTreeTacticalComponent::StartFire, true);
 	BindKey(EKeys::Gamepad_RightTrigger, IE_Released, &UTreeTacticalComponent::StopFire, true);
 
-	// True Aim-Down-Sights (consumes RMB so legacy FOV-only ADS does not fight us)
 	BindKey(EKeys::RightMouseButton, IE_Pressed, &UTreeTacticalComponent::StartADS, true);
 	BindKey(EKeys::RightMouseButton, IE_Released, &UTreeTacticalComponent::StopADS, true);
 	BindKey(EKeys::Gamepad_LeftTrigger, IE_Pressed, &UTreeTacticalComponent::StartADS, true);
 	BindKey(EKeys::Gamepad_LeftTrigger, IE_Released, &UTreeTacticalComponent::StopADS, true);
 
-	// Reload
+	// Reload, Frag Grenade, Flashlight, Fire Mode, Weapon Slots
 	BindKey(EKeys::R, IE_Pressed, &UTreeTacticalComponent::StartReload, true);
 	BindKey(EKeys::Gamepad_FaceButton_Left, IE_Pressed, &UTreeTacticalComponent::StartReload, true);
+	BindKey(EKeys::G, IE_Pressed, &UTreeTacticalComponent::ThrowFragGrenade, true);
+	BindKey(EKeys::L, IE_Pressed, &UTreeTacticalComponent::ToggleFlashlight, true);
+	BindKey(EKeys::MiddleMouseButton, IE_Pressed, &UTreeTacticalComponent::ToggleFireMode, true);
+	BindKey(EKeys::K, IE_Pressed, &UTreeTacticalComponent::ToggleFireMode, true);
+	BindKey(EKeys::One, IE_Pressed, &UTreeTacticalComponent::SelectSlot1, true);
+	BindKey(EKeys::Two, IE_Pressed, &UTreeTacticalComponent::SelectSlot2, true);
+	BindKey(EKeys::Three, IE_Pressed, &UTreeTacticalComponent::SelectSlot3, true);
 
-	// Crouch (C toggle, LeftControl hold)
+	// Enter / Exit ANY Vehicle (F) & Vehicle Camera Toggle (V, non-consuming so on-foot V still works!)
+	BindKey(EKeys::F, IE_Pressed, &UTreeTacticalComponent::ToggleEnterExitVehicle, true);
+	BindKey(EKeys::V, IE_Pressed, &UTreeTacticalComponent::ToggleVehicleCameraView, false);
+
+	// Stance & Lean
 	BindKey(EKeys::C, IE_Pressed, &UTreeTacticalComponent::ToggleCrouch, true);
 	BindKey(EKeys::LeftControl, IE_Pressed, &UTreeTacticalComponent::StartCrouchHold, true);
 	BindKey(EKeys::LeftControl, IE_Released, &UTreeTacticalComponent::StopCrouchHold, true);
 	BindKey(EKeys::Gamepad_FaceButton_Right, IE_Pressed, &UTreeTacticalComponent::ToggleCrouch, true);
 
-	// Lay down / Prone (Z or X toggle)
 	BindKey(EKeys::Z, IE_Pressed, &UTreeTacticalComponent::ToggleProne, true);
 	BindKey(EKeys::X, IE_Pressed, &UTreeTacticalComponent::ToggleProne, true);
 
-	// Lean Left / Right (Q / E)
 	BindKey(EKeys::Q, IE_Pressed, &UTreeTacticalComponent::OnLeanLeftPressed, true);
 	BindKey(EKeys::Q, IE_Released, &UTreeTacticalComponent::OnLeanLeftReleased, true);
 	BindKey(EKeys::E, IE_Pressed, &UTreeTacticalComponent::OnLeanRightPressed, true);
@@ -236,7 +276,6 @@ void UTreeTacticalComponent::TryBindInputs()
 	BindKey(EKeys::Gamepad_RightShoulder, IE_Pressed, &UTreeTacticalComponent::OnLeanRightPressed, true);
 	BindKey(EKeys::Gamepad_RightShoulder, IE_Released, &UTreeTacticalComponent::OnLeanRightReleased, true);
 
-	// Space stands up from crouch/prone without consuming normal jump when standing
 	BindKey(EKeys::SpaceBar, IE_Pressed, &UTreeTacticalComponent::OnJumpPressed, false);
 
 	bInputsBound = true;
@@ -244,21 +283,11 @@ void UTreeTacticalComponent::TryBindInputs()
 
 void UTreeTacticalComponent::CreateTacticalHUD()
 {
-	if (HUDViewportContainer.IsValid())
-	{
-		return;
-	}
-
+	if (HUDViewportContainer.IsValid()) return;
 	ACharacter* Char = OwnerChar.Get();
-	if (!Char)
-	{
-		return;
-	}
+	if (!Char) return;
 	APlayerController* PC = Cast<APlayerController>(Char->GetController());
-	if (!PC || !PC->IsLocalController())
-	{
-		return;
-	}
+	if (!PC || !PC->IsLocalController()) return;
 
 	if (GEngine && GEngine->GameViewport)
 	{
@@ -278,6 +307,484 @@ void UTreeTacticalComponent::RemoveTacticalHUD()
 	HUDWidget.Reset();
 }
 
+void UTreeTacticalComponent::PushKillfeedMessage(const FString& Message, bool bHighlight)
+{
+	FTreeKillfeedEntry Entry;
+	Entry.Text = Message;
+	Entry.bHighlight = bHighlight;
+	Entry.TimeRemaining = 5.5f;
+	Killfeed.Insert(Entry, 0);
+	if (Killfeed.Num() > 4)
+	{
+		Killfeed.SetNum(4);
+	}
+}
+
+void UTreeTacticalComponent::OnExplosionHitCombatant(AActor* HitActor)
+{
+	if (!HitActor) return;
+	HitmarkerAlpha = 1.0f;
+	if (IsActorAlreadyDead(HitActor))
+	{
+		bLastHitCritical = true;
+		HitFeedbackAlpha = 1.0f;
+		HitFeedbackText = TEXT("FRAG KILL");
+		PushKillfeedMessage(TEXT("YOU  [M67 FRAG]  HOSTILE"), true);
+		NotifyPlayerControllerHitmarker(true);
+		if (ACharacter* Char = OwnerChar.Get())
+		{
+			if (UFunction* CreditFn = Char->FindFunction(FName("TW Credit")))
+			{
+				TArray<uint8> CreditParams;
+				CreditParams.SetNumZeroed(CreditFn->ParmsSize);
+				Char->ProcessEvent(CreditFn, CreditParams.GetData());
+			}
+		}
+	}
+	else
+	{
+		NotifyPlayerControllerHitmarker(false);
+	}
+}
+
+void UTreeTacticalComponent::AddCameraImpulse(float Strength)
+{
+	if (APlayerController* PC = CachedPC.Get())
+	{
+		PC->AddPitchInput(FMath::FRandRange(-Strength, Strength * 0.4f));
+		PC->AddYawInput(FMath::FRandRange(-Strength * 0.7f, Strength * 0.7f));
+	}
+}
+
+FString UTreeTacticalComponent::GetActiveWeaponName() const
+{
+	if (WeaponSlots.IsValidIndex(ActiveWeaponSlot))
+	{
+		return WeaponSlots[ActiveWeaponSlot].Name;
+	}
+	return TEXT("M4A1 CARBINE");
+}
+
+void UTreeTacticalComponent::SelectWeaponSlot(int32 SlotIndex)
+{
+	if (bDrivingVehicle || IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
+	InitWeaponSlots();
+	if (!WeaponSlots.IsValidIndex(SlotIndex) || SlotIndex == ActiveWeaponSlot) return;
+
+	// Save current slot ammo state
+	if (WeaponSlots.IsValidIndex(ActiveWeaponSlot))
+	{
+		WeaponSlots[ActiveWeaponSlot].CurAmmo = CurrentAmmo;
+		WeaponSlots[ActiveWeaponSlot].ResAmmo = ReserveAmmo;
+	}
+
+	ActiveWeaponSlot = SlotIndex;
+	const FTreeWeaponSlotState& Slot = WeaponSlots[ActiveWeaponSlot];
+	MagazineSize = Slot.MagSize;
+	CurrentAmmo = Slot.CurAmmo;
+	ReserveAmmo = Slot.ResAmmo;
+	MaxReserveAmmo = Slot.MaxRes;
+	FireInterval = Slot.FireRate;
+	ReloadDuration = Slot.ReloadTime;
+	BaseDamage = Slot.BodyDmg;
+	bFullAutoMode = Slot.bFullAuto;
+	CancelReload();
+	PushKillfeedMessage(FString::Printf(TEXT("EQUIPPED %s"), *Slot.Name), false);
+}
+
+void UTreeTacticalComponent::ToggleFireMode()
+{
+	if (bDrivingVehicle || IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
+	bFullAutoMode = !bFullAutoMode;
+	if (WeaponSlots.IsValidIndex(ActiveWeaponSlot))
+	{
+		WeaponSlots[ActiveWeaponSlot].bFullAuto = bFullAutoMode;
+	}
+}
+
+void UTreeTacticalComponent::ToggleFlashlight()
+{
+	if (IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
+	bFlashlightOn = !bFlashlightOn;
+	if (TacticalFlashlight)
+	{
+		TacticalFlashlight->SetVisibility(bFlashlightOn);
+	}
+}
+
+void UTreeTacticalComponent::ThrowFragGrenade()
+{
+	if (bDrivingVehicle || IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
+	if (FragGrenades <= 0)
+	{
+		HitFeedbackText = TEXT("NO GRENADES");
+		HitFeedbackAlpha = 0.85f;
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	APlayerController* PC = CachedPC.Get();
+	ACharacter* Char = OwnerChar.Get();
+	if (!World || !PC || !Char) return;
+
+	FragGrenades--;
+
+	FVector CamLoc;
+	FRotator CamRot;
+	PC->GetPlayerViewPoint(CamLoc, CamRot);
+
+	const FVector SpawnLoc = CamLoc + CamRot.Vector() * 65.0f + FVector(0.0f, 0.0f, -8.0f);
+	const FVector ThrowVel = (CamRot.Vector() + FVector(0.0f, 0.0f, 0.24f)).GetSafeNormal() * 1450.0f + Char->GetVelocity() * 0.35f;
+
+	FActorSpawnParameters Params;
+	Params.Owner = Char;
+	Params.Instigator = Char;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	if (ATreeFragGrenade* Grenade = World->SpawnActor<ATreeFragGrenade>(ATreeFragGrenade::StaticClass(), SpawnLoc, CamRot, Params))
+	{
+		Grenade->LaunchGrenade(ThrowVel, this);
+		HitFeedbackText = TEXT("FRAG OUT!");
+		HitFeedbackAlpha = 0.9f;
+		bLastHitCritical = false;
+	}
+}
+
+bool UTreeTacticalComponent::IsDrivableVehicleActor(AActor* Actor) const
+{
+	if (!Actor || Actor == OwnerChar.Get()) return false;
+	const FString Cls = Actor->GetClass()->GetName().ToLower();
+	const FString Name = Actor->GetName().ToLower();
+	const FString Combined = Cls + TEXT(" ") + Name;
+
+	if (Combined.Contains(TEXT("streettransport")) || Combined.Contains(TEXT("damagecar")))
+	{
+		return true;
+	}
+	if (Combined.Contains(TEXT("vehcar")) || Combined.Contains(TEXT("vehtruck")) || Combined.Contains(TEXT("vehvan")))
+	{
+		// Avoid broken/debris fragments
+		if (!Combined.Contains(TEXT("chunk")) && !Combined.Contains(TEXT("bumper")) && !Combined.Contains(TEXT("glass")))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void UTreeTacticalComponent::ToggleEnterExitVehicle()
+{
+	if (IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
+
+	if (bDrivingVehicle)
+	{
+		ExitVehicle();
+	}
+	else if (NearbyVehicle.IsValid())
+	{
+		EnterVehicle(NearbyVehicle.Get());
+	}
+}
+
+void UTreeTacticalComponent::ToggleVehicleCameraView()
+{
+	if (bDrivingVehicle)
+	{
+		bVehicleCockpitCam = !bVehicleCockpitCam;
+	}
+}
+
+void UTreeTacticalComponent::EnterVehicle(AActor* VehicleActor)
+{
+	ACharacter* Char = OwnerChar.Get();
+	APlayerController* PC = CachedPC.Get();
+	UWorld* World = GetWorld();
+	if (!VehicleActor || !Char || !PC || !World) return;
+
+	// Stop ADS / reload / firing cleanly
+	StopFire();
+	StopADS();
+	CancelReload();
+
+	// Make vehicle root movable so we can drive ANY city vehicle smoothly!
+	if (USceneComponent* VRoot = VehicleActor->GetRootComponent())
+	{
+		VRoot->SetMobility(EComponentMobility::Movable);
+		if (UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(VRoot))
+		{
+			Prim->SetSimulatePhysics(false);
+		}
+	}
+
+	DrivenVehicle = VehicleActor;
+	bDrivingVehicle = true;
+	bVehicleCockpitCam = false;
+	VehicleForwardSpeed = 0.0f;
+	VehicleHullHP = VehicleMaxHullHP;
+
+	// Hide player & disable player collision while seated
+	Char->SetActorHiddenInGame(true);
+	Char->SetActorEnableCollision(false);
+	if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
+	{
+		Move->StopMovementImmediately();
+		Move->DisableMovement();
+	}
+
+	// Spawn smooth vehicle camera
+	if (!VehicleCamera.IsValid())
+	{
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		VehicleCamera = World->SpawnActor<ACameraActor>(ACameraActor::StaticClass(), VehicleActor->GetActorLocation() + FVector(0, 0, 220), VehicleActor->GetActorRotation(), Params);
+		if (VehicleCamera.IsValid() && VehicleCamera->GetCameraComponent())
+		{
+			VehicleCamera->GetCameraComponent()->SetFieldOfView(86.0f);
+			VehicleCamera->GetCameraComponent()->bConstrainAspectRatio = false;
+		}
+	}
+	if (VehicleCamera.IsValid())
+	{
+		PC->SetViewTargetWithBlend(VehicleCamera.Get(), 0.35f, VTBlend_Cubic);
+	}
+
+	// Trigger native motor start audio if it's a BP_StreetTransport
+	if (UFunction* StartFn = VehicleActor->FindFunction(FName("TW Motor Start")))
+	{
+		TArray<uint8> Params;
+		Params.SetNumZeroed(StartFn->ParmsSize);
+		VehicleActor->ProcessEvent(StartFn, Params.GetData());
+	}
+
+	PushKillfeedMessage(TEXT("ENTERED VEHICLE  [WASD] DRIVE  [F] EXIT"), false);
+}
+
+void UTreeTacticalComponent::ExitVehicle()
+{
+	if (!bDrivingVehicle) return;
+
+	ACharacter* Char = OwnerChar.Get();
+	APlayerController* PC = CachedPC.Get();
+	AActor* Veh = DrivenVehicle.Get();
+
+	bDrivingVehicle = false;
+	VehicleForwardSpeed = 0.0f;
+	DrivenVehicle.Reset();
+
+	if (Char)
+	{
+		if (Veh)
+		{
+			const FVector ExitLoc = Veh->GetActorLocation() - Veh->GetActorRightVector() * 220.0f + FVector(0.0f, 0.0f, 95.0f);
+			Char->SetActorLocation(ExitLoc, false, nullptr, ETeleportType::TeleportPhysics);
+		}
+		Char->SetActorHiddenInGame(false);
+		Char->SetActorEnableCollision(true);
+		if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
+		{
+			Move->SetMovementMode(MOVE_Walking);
+		}
+		if (PC)
+		{
+			PC->SetViewTargetWithBlend(Char, 0.3f, VTBlend_Cubic);
+		}
+	}
+}
+
+void UTreeTacticalComponent::UpdateVehicleDetectionAndDriving(float DeltaTime)
+{
+	UWorld* World = GetWorld();
+	ACharacter* Char = OwnerChar.Get();
+	APlayerController* PC = CachedPC.Get();
+	if (!World || !Char || !PC) return;
+
+	if (!bDrivingVehicle)
+	{
+		// Scan every 0.35s for nearest drivable vehicle within 440cm
+		VehicleScanTimer -= DeltaTime;
+		if (VehicleScanTimer <= 0.0f)
+		{
+			VehicleScanTimer = 0.35f;
+			NearbyVehicle.Reset();
+			float BestDistSq = FMath::Square(440.0f);
+			const FVector PlayerLoc = Char->GetActorLocation();
+
+			for (TActorIterator<AActor> It(World); It; ++It)
+			{
+				AActor* Candidate = *It;
+				if (!IsDrivableVehicleActor(Candidate)) continue;
+				const float DistSq = FVector::DistSquared(PlayerLoc, Candidate->GetActorLocation());
+				if (DistSq < BestDistSq)
+				{
+					BestDistSq = DistSq;
+					NearbyVehicle = Candidate;
+				}
+			}
+		}
+		return;
+	}
+
+	// Currently driving!
+	AActor* Veh = DrivenVehicle.Get();
+	if (!Veh || IsOwnerDead())
+	{
+		ExitVehicle();
+		return;
+	}
+
+	// Read WASD + Space directly from PlayerController
+	float Throttle = 0.0f;
+	if (PC->IsInputKeyDown(EKeys::W) || PC->IsInputKeyDown(EKeys::Up)) Throttle += 1.0f;
+	if (PC->IsInputKeyDown(EKeys::S) || PC->IsInputKeyDown(EKeys::Down)) Throttle -= 1.0f;
+
+	float Steer = 0.0f;
+	if (PC->IsInputKeyDown(EKeys::D) || PC->IsInputKeyDown(EKeys::Right)) Steer += 1.0f;
+	if (PC->IsInputKeyDown(EKeys::A) || PC->IsInputKeyDown(EKeys::Left)) Steer -= 1.0f;
+
+	const bool bHandbrake = PC->IsInputKeyDown(EKeys::SpaceBar);
+
+	// Acceleration / braking / drag physics
+	const float MaxFwdSpeed = 2200.0f;   // ~80 km/h
+	const float MaxRevSpeed = -650.0f;
+	if (bHandbrake)
+	{
+		VehicleForwardSpeed = FMath::FInterpTo(VehicleForwardSpeed, 0.0f, DeltaTime, 6.5f);
+	}
+	else if (!FMath::IsNearlyZero(Throttle))
+	{
+		const float Accel = (Throttle > 0.0f) ? 1150.0f : 950.0f;
+		VehicleForwardSpeed = FMath::Clamp(VehicleForwardSpeed + Throttle * Accel * DeltaTime, MaxRevSpeed, MaxFwdSpeed);
+	}
+	else
+	{
+		VehicleForwardSpeed = FMath::FInterpTo(VehicleForwardSpeed, 0.0f, DeltaTime, 1.8f);
+	}
+
+	// Speed-sensitive steering
+	FRotator VehRot = Veh->GetActorRotation();
+	if (FMath::Abs(VehicleForwardSpeed) > 35.0f && !FMath::IsNearlyZero(Steer))
+	{
+		const float TurnDir = (VehicleForwardSpeed >= 0.0f) ? 1.0f : -1.0f;
+		const float SpeedFactor = FMath::Clamp(FMath::Abs(VehicleForwardSpeed) / 500.0f, 0.25f, 1.0f);
+		const float DriftBoost = bHandbrake ? 1.45f : 1.0f;
+		VehRot.Yaw += Steer * TurnDir * 85.0f * SpeedFactor * DriftBoost * DeltaTime;
+	}
+
+	const FVector ForwardDir = FRotationMatrix(FRotator(0.0f, VehRot.Yaw, 0.0f)).GetScaledAxis(EAxis::X);
+	const FVector CurLoc = Veh->GetActorLocation();
+	FVector NextLoc = CurLoc + ForwardDir * VehicleForwardSpeed * DeltaTime;
+
+	// Forward obstacle / ramming sweep (breach YardWalls, wreck DamageCars, roadkill AI, stop at solid buildings!)
+	if (FMath::Abs(VehicleForwardSpeed) > 60.0f)
+	{
+		const FVector MoveDir = ForwardDir * FMath::Sign(VehicleForwardSpeed);
+		FCollisionQueryParams SweepParams(SCENE_QUERY_STAT(TreeVehicleSweep), false, Veh);
+		SweepParams.AddIgnoredActor(Char);
+
+		FHitResult FrontHit;
+		const bool bHitAhead = World->SweepSingleByChannel(
+			FrontHit,
+			CurLoc + FVector(0.0f, 0.0f, 80.0f),
+			NextLoc + MoveDir * 140.0f + FVector(0.0f, 0.0f, 80.0f),
+			FQuat::Identity,
+			ECC_WorldStatic,
+			FCollisionShape::MakeSphere(70.0f),
+			SweepParams);
+
+		if (bHitAhead && FrontHit.GetActor())
+		{
+			AActor* HitA = FrontHit.GetActor();
+			const FString HitCls = HitA->GetClass()->GetName();
+			if (HitCls.Contains(TEXT("YardWall")) && FMath::Abs(VehicleForwardSpeed) > 400.0f)
+			{
+				ATreeFragGrenade::TriggerTreeWorldDestructionOnActor(HitA, FrontHit.ImpactPoint, MoveDir, 200.0f, true, this);
+				VehicleForwardSpeed *= 0.65f;
+				AddCameraImpulse(2.2f);
+			}
+			else if (HitCls.Contains(TEXT("DamageCar")) || HitCls.Contains(TEXT("ExplosiveBarrel")))
+			{
+				ATreeFragGrenade::TriggerTreeWorldDestructionOnActor(HitA, FrontHit.ImpactPoint, MoveDir, FMath::Abs(VehicleForwardSpeed) * 0.12f, FMath::Abs(VehicleForwardSpeed) > 700.0f, this);
+				VehicleForwardSpeed *= 0.45f;
+				AddCameraImpulse(1.8f);
+			}
+			else if (HitA->IsA<APawn>() && FMath::Abs(VehicleForwardSpeed) > 300.0f)
+			{
+				// Roadkill enemy AI!
+				FHitResult DummyHit = FrontHit;
+				ApplyDamageToActor(HitA, DummyHit, MoveDir, 9999.0f, false);
+				PushKillfeedMessage(TEXT("YOU  [ROADKILL]  HOSTILE"), true);
+				HitmarkerAlpha = 1.0f;
+				bLastHitCritical = true;
+			}
+			else if (FrontHit.Distance < 130.0f)
+			{
+				// Solid building wall — stop cleanly without clipping inside
+				NextLoc = CurLoc;
+				VehicleForwardSpeed = -VehicleForwardSpeed * 0.25f;
+				AddCameraImpulse(1.2f);
+			}
+		}
+	}
+
+	// Ground-hugging height trace so the vehicle rides smoothly over curbs & streets
+	FHitResult GroundHit;
+	FCollisionQueryParams GParams(SCENE_QUERY_STAT(TreeVehicleGround), false, Veh);
+	GParams.AddIgnoredActor(Char);
+	if (World->LineTraceSingleByChannel(GroundHit, NextLoc + FVector(0, 0, 140.0f), NextLoc - FVector(0, 0, 260.0f), ECC_WorldStatic, GParams))
+	{
+		NextLoc.Z = FMath::FInterpTo(CurLoc.Z, GroundHit.ImpactPoint.Z + 4.0f, DeltaTime, 14.0f);
+	}
+
+	Veh->SetActorLocationAndRotation(NextLoc, VehRot, false, nullptr, ETeleportType::TeleportPhysics);
+	Char->SetActorLocation(NextLoc + FVector(0, 0, 80.0f), false, nullptr, ETeleportType::TeleportPhysics);
+
+	// Update smooth chase or Bodycam cockpit camera
+	if (ACameraActor* Cam = VehicleCamera.Get())
+	{
+		FVector DesiredCamLoc;
+		FRotator DesiredCamRot;
+		if (bVehicleCockpitCam)
+		{
+			// Bodycam dash / hood perspective
+			DesiredCamLoc = NextLoc + ForwardDir * 35.0f + FVector(0.0f, 0.0f, 145.0f);
+			DesiredCamRot = VehRot;
+		}
+		else
+		{
+			// Battlefield 3rd-person chase camera
+			DesiredCamLoc = NextLoc - ForwardDir * 520.0f + FVector(0.0f, 0.0f, 225.0f);
+			DesiredCamRot = ((NextLoc + ForwardDir * 250.0f + FVector(0.0f, 0.0f, 95.0f)) - DesiredCamLoc).Rotation();
+		}
+		const FVector SmoothLoc = FMath::VInterpTo(Cam->GetActorLocation(), DesiredCamLoc, DeltaTime, 12.0f);
+		const FRotator SmoothRot = FMath::RInterpTo(Cam->GetActorRotation(), DesiredCamRot, DeltaTime, 10.0f);
+		Cam->SetActorLocationAndRotation(SmoothLoc, SmoothRot);
+	}
+}
+
+void UTreeTacticalComponent::UpdatePlayerDamageFlash(float DeltaTime)
+{
+	DamageFlashAlpha = FMath::Max(0.0f, DamageFlashAlpha - DeltaTime * 2.2f);
+	AActor* Owner = GetOwner();
+	if (!Owner) return;
+
+	float CurHP = LastKnownHealth;
+	if (FDoubleProperty* DHP = FindFProperty<FDoubleProperty>(Owner->GetClass(), FName("Health")))
+	{
+		CurHP = (float)DHP->GetPropertyValue_InContainer(Owner);
+	}
+	else if (FFloatProperty* FHP = FindFProperty<FFloatProperty>(Owner->GetClass(), FName("Health")))
+	{
+		CurHP = FHP->GetPropertyValue_InContainer(Owner);
+	}
+
+	if (CurHP + 1.0f < LastKnownHealth)
+	{
+		DamageFlashAlpha = 0.85f;
+		AddCameraImpulse(0.9f);
+	}
+	LastKnownHealth = CurHP;
+}
+
 void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
@@ -285,16 +792,10 @@ void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	if (!OwnerChar.IsValid())
 	{
 		OwnerChar = Cast<ACharacter>(GetOwner());
-		if (!OwnerChar.IsValid())
-		{
-			return;
-		}
+		if (!OwnerChar.IsValid()) return;
 	}
 
-	if (!bCachedBaseTransforms)
-	{
-		CacheOwnerComponents();
-	}
+	if (!bCachedBaseTransforms) CacheOwnerComponents();
 	if (!bInputsBound)
 	{
 		TryBindInputs();
@@ -302,6 +803,17 @@ void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	}
 
 	CheckRespawnAmmoReset();
+	UpdatePlayerDamageFlash(DeltaTime);
+
+	// Decay killfeed timers
+	for (int32 i = Killfeed.Num() - 1; i >= 0; --i)
+	{
+		Killfeed[i].TimeRemaining -= DeltaTime;
+		if (Killfeed[i].TimeRemaining <= 0.0f)
+		{
+			Killfeed.RemoveAt(i);
+		}
+	}
 
 	TimeSinceLastShot += DeltaTime;
 	HitmarkerAlpha = FMath::Max(0.0f, HitmarkerAlpha - DeltaTime * 4.5f);
@@ -310,10 +822,17 @@ void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	if (StatusBannerTimer > 0.0f)
 	{
 		StatusBannerTimer -= DeltaTime;
-		if (StatusBannerTimer <= 0.0f)
-		{
-			StatusBanner.Empty();
-		}
+		if (StatusBannerTimer <= 0.0f) StatusBanner.Empty();
+	}
+
+	// Vehicle detection & driving
+	if (!UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld()))
+	{
+		UpdateVehicleDetectionAndDriving(DeltaTime);
+	}
+	if (bDrivingVehicle)
+	{
+		return;
 	}
 
 	// Smooth recoil recovery
@@ -328,13 +847,10 @@ void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	if (bIsReloading)
 	{
 		ReloadElapsed += DeltaTime;
-		if (ReloadElapsed >= ReloadDuration)
-		{
-			FinishReload();
-		}
+		if (ReloadElapsed >= ReloadDuration) FinishReload();
 	}
 
-	// Compute dynamic spread for HUD & firing
+	// Dynamic spread
 	float BaseSpread = 1.35f;
 	if (bIsADS)
 	{
@@ -356,30 +872,27 @@ void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	}
 	const float Speed2D = OwnerChar->GetVelocity().Size2D();
 	const float MoveSpread = (Speed2D / FMath::Max(1.0f, StandWalkSpeed)) * (bIsADS ? 0.18f : 1.15f);
-	const float TargetSpread = BaseSpread + MoveSpread + RecoilBloom;
-	CurrentSpreadDegrees = FMath::FInterpTo(CurrentSpreadDegrees, TargetSpread, DeltaTime, 12.0f);
+	CurrentSpreadDegrees = FMath::FInterpTo(CurrentSpreadDegrees, BaseSpread + MoveSpread + RecoilBloom, DeltaTime, 12.0f);
 
-	// Full-auto fire loop
+	// Fire loop (respects Auto vs Semi mode)
 	if (bFireHeld && !bIsReloading && !IsOwnerDead())
 	{
-		if (TimeSinceLastShot >= FireInterval)
+		if ((bFullAutoMode || !bSemiTriggerConsumed) && TimeSinceLastShot >= FireInterval)
 		{
 			if (CurrentAmmo > 0)
 			{
+				bSemiTriggerConsumed = true;
 				ExecuteShot();
+			}
+			else if (ReserveAmmo > 0)
+			{
+				StartReload();
 			}
 			else
 			{
-				if (ReserveAmmo > 0)
-				{
-					StartReload();
-				}
-				else
-				{
-					TimeSinceLastShot = 0.0f;
-					StatusBanner = TEXT("OUT OF AMMO");
-					StatusBannerTimer = 1.2f;
-				}
+				TimeSinceLastShot = 0.0f;
+				StatusBanner = TEXT("OUT OF AMMO");
+				StatusBannerTimer = 1.2f;
 			}
 		}
 	}
@@ -391,15 +904,14 @@ void UTreeTacticalComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 
 void UTreeTacticalComponent::StartFire()
 {
-	if (IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld()))
-	{
-		return;
-	}
+	if (bDrivingVehicle || IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
 	bFireHeld = true;
+	bSemiTriggerConsumed = false;
 	if (!bIsReloading && TimeSinceLastShot >= FireInterval)
 	{
 		if (CurrentAmmo > 0)
 		{
+			bSemiTriggerConsumed = true;
 			ExecuteShot();
 		}
 		else if (ReserveAmmo > 0)
@@ -412,18 +924,13 @@ void UTreeTacticalComponent::StartFire()
 void UTreeTacticalComponent::StopFire()
 {
 	bFireHeld = false;
+	bSemiTriggerConsumed = false;
 }
 
 void UTreeTacticalComponent::StartReload()
 {
-	if (bIsReloading || IsOwnerDead())
-	{
-		return;
-	}
-	if (CurrentAmmo >= MagazineSize || ReserveAmmo <= 0)
-	{
-		return;
-	}
+	if (bDrivingVehicle || bIsReloading || IsOwnerDead()) return;
+	if (CurrentAmmo >= MagazineSize || ReserveAmmo <= 0) return;
 
 	bIsReloading = true;
 	ReloadElapsed = 0.0f;
@@ -457,19 +964,16 @@ void UTreeTacticalComponent::RefillAllAmmo()
 {
 	CurrentAmmo = MagazineSize;
 	ReserveAmmo = FMath::Max(ReserveAmmo, 150);
+	FragGrenades = MaxFragGrenades;
 	bIsReloading = false;
 	ReloadElapsed = 0.0f;
 }
 
 void UTreeTacticalComponent::StartADS()
 {
-	if (IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld()))
-	{
-		return;
-	}
+	if (bDrivingVehicle || IsOwnerDead() || UTreeTitleIntroSubsystem::IsWorldInTitleMode(GetWorld())) return;
 	bIsADS = true;
 
-	// If currently in 3rd-person, immediately switch to true 1st-person gun sights!
 	if (TPCamera.IsValid() && FPSCamera.IsValid() && TPCamera->IsActive())
 	{
 		bWasThirdPersonBeforeADS = true;
@@ -502,59 +1006,36 @@ void UTreeTacticalComponent::StopADS()
 
 void UTreeTacticalComponent::ToggleCrouch()
 {
-	if (CurrentStance == ETreeStance::Crouching)
-	{
-		SetStance(ETreeStance::Standing);
-	}
-	else
-	{
-		SetStance(ETreeStance::Crouching);
-	}
+	if (bDrivingVehicle) return;
+	SetStance(CurrentStance == ETreeStance::Crouching ? ETreeStance::Standing : ETreeStance::Crouching);
 }
 
 void UTreeTacticalComponent::StartCrouchHold()
 {
-	if (CurrentStance == ETreeStance::Standing)
-	{
-		SetStance(ETreeStance::Crouching);
-	}
+	if (!bDrivingVehicle && CurrentStance == ETreeStance::Standing) SetStance(ETreeStance::Crouching);
 }
 
 void UTreeTacticalComponent::StopCrouchHold()
 {
-	if (CurrentStance == ETreeStance::Crouching)
-	{
-		SetStance(ETreeStance::Standing);
-	}
+	if (!bDrivingVehicle && CurrentStance == ETreeStance::Crouching) SetStance(ETreeStance::Standing);
 }
 
 void UTreeTacticalComponent::ToggleProne()
 {
-	if (CurrentStance == ETreeStance::Prone)
-	{
-		SetStance(ETreeStance::Standing);
-	}
-	else
-	{
-		SetStance(ETreeStance::Prone);
-	}
+	if (bDrivingVehicle) return;
+	SetStance(CurrentStance == ETreeStance::Prone ? ETreeStance::Standing : ETreeStance::Prone);
 }
 
 void UTreeTacticalComponent::SetStance(ETreeStance NewStance)
 {
-	if (NewStance == CurrentStance)
-	{
-		return;
-	}
+	if (NewStance == CurrentStance) return;
 
 	float TargetHalf = StandingHalfHeight;
 	if (NewStance == ETreeStance::Crouching) TargetHalf = CrouchHalfHeight;
 	else if (NewStance == ETreeStance::Prone) TargetHalf = ProneHalfHeight;
 
-	// If rising to a taller stance, verify overhead clearance first
 	if (TargetHalf > CurrentHalfHeight && !HasStandUpClearance(TargetHalf))
 	{
-		// Try stepping up to crouch if standing is blocked
 		if (NewStance == ETreeStance::Standing && CurrentStance == ETreeStance::Prone && HasStandUpClearance(CrouchHalfHeight))
 		{
 			CurrentStance = ETreeStance::Crouching;
@@ -572,22 +1053,14 @@ void UTreeTacticalComponent::OnLeanRightReleased() { bLeanRightHeld = false; }
 
 void UTreeTacticalComponent::OnJumpPressed()
 {
-	if (CurrentStance == ETreeStance::Prone)
-	{
-		SetStance(ETreeStance::Crouching);
-	}
-	else if (CurrentStance == ETreeStance::Crouching)
-	{
-		SetStance(ETreeStance::Standing);
-	}
+	if (bDrivingVehicle) return;
+	if (CurrentStance == ETreeStance::Prone) SetStance(ETreeStance::Crouching);
+	else if (CurrentStance == ETreeStance::Crouching) SetStance(ETreeStance::Standing);
 }
 
 float UTreeTacticalComponent::GetReloadProgress() const
 {
-	if (!bIsReloading || ReloadDuration <= KINDA_SMALL_NUMBER)
-	{
-		return 0.0f;
-	}
+	if (!bIsReloading || ReloadDuration <= KINDA_SMALL_NUMBER) return 0.0f;
 	return FMath::Clamp(ReloadElapsed / ReloadDuration, 0.0f, 1.0f);
 }
 
@@ -595,12 +1068,8 @@ bool UTreeTacticalComponent::TraceBallisticRay(const FVector& Start, const FVect
 {
 	UWorld* World = GetWorld();
 	ACharacter* Char = OwnerChar.Get();
-	if (!World || !Char)
-	{
-		return false;
-	}
+	if (!World || !Char) return false;
 
-	// ObjectTypes MUST include PhysicsBody (Ragdoll) because BP_AI_TW & BP_Police ignore ECC_Visibility!
 	FCollisionObjectQueryParams ObjParams;
 	ObjParams.AddObjectTypesToQuery(ECC_WorldStatic);
 	ObjParams.AddObjectTypesToQuery(ECC_WorldDynamic);
@@ -621,23 +1090,12 @@ bool UTreeTacticalComponent::TraceBallisticRay(const FVector& Start, const FVect
 	{
 		AActor* HitActor = H.GetActor();
 		UPrimitiveComponent* HitComp = H.GetComponent();
-		if (!HitActor || HitActor == Char)
-		{
-			continue;
-		}
-		if (HitComp && HitComp->GetCollisionEnabled() == ECollisionEnabled::NoCollision)
-		{
-			continue;
-		}
-		// Skip already-dead ragdolls so bullets don't get eaten by corpses
-		if (HitActor->IsA<APawn>() && IsActorAlreadyDead(HitActor))
-		{
-			continue;
-		}
+		if (!HitActor || HitActor == Char) continue;
+		if (HitComp && HitComp->GetCollisionEnabled() == ECollisionEnabled::NoCollision) continue;
+		if (HitActor->IsA<APawn>() && IsActorAlreadyDead(HitActor)) continue;
 		OutHit = H;
 		return true;
 	}
-
 	return false;
 }
 
@@ -645,34 +1103,21 @@ void UTreeTacticalComponent::DrawCleanTracer(const FVector& Start, const FVector
 {
 	UWorld* World = GetWorld();
 	ULineBatchComponent* LineBatch = World ? World->GetLineBatcher(UWorld::ELineBatcherType::World) : nullptr;
-	if (!LineBatch)
-	{
-		return;
-	}
-	// Short, crisp ballistic tracer streak (zero dynamic PointLights, zero wall-bounce artifacts)
+	if (!LineBatch) return;
+
 	const FVector Dir = (End - Start).GetSafeNormal();
 	const FVector VisualStart = Start + Dir * 22.0f;
-	LineBatch->DrawLine(
-		VisualStart,
-		End,
-		FLinearColor(1.0f, 0.88f, 0.52f, 0.85f),
-		SDPG_World,
-		1.15f,
-		0.045f);
+	LineBatch->DrawLine(VisualStart, End, FLinearColor(1.0f, 0.88f, 0.52f, 0.85f), SDPG_World, 1.15f, 0.045f);
 }
 
 void UTreeTacticalComponent::SpawnCleanImpactFX(const FHitResult& Hit, bool bHitCombatant) const
 {
 	UWorld* World = GetWorld();
-	if (!World || bHitCombatant)
-	{
-		return;
-	}
+	if (!World || bHitCombatant) return;
 
 	const FVector Loc = Hit.ImpactPoint + Hit.ImpactNormal * 0.8f;
 	const FRotator NormalRot = Hit.ImpactNormal.Rotation();
 
-	// Pick material-appropriate subtle Niagara puff + bullet hole decal
 	UNiagaraSystem* ChosenFX = ImpactWallFX;
 	UMaterialInterface* ChosenDecal = DecalHoleWall;
 
@@ -680,16 +1125,15 @@ void UTreeTacticalComponent::SpawnCleanImpactFX(const FHitResult& Hit, bool bHit
 	{
 		switch (Hit.PhysMaterial->SurfaceType)
 		{
-		case SurfaceType3: // Metal
+		case SurfaceType3:
 			ChosenFX = ImpactMetalFX ? ImpactMetalFX : ImpactWallFX;
 			ChosenDecal = DecalHoleMetal ? DecalHoleMetal : DecalHoleWall;
 			break;
-		case SurfaceType4: // Wood
+		case SurfaceType4:
 			ChosenFX = ImpactWoodFX ? ImpactWoodFX : ImpactWallFX;
 			ChosenDecal = DecalHoleWood ? DecalHoleWood : DecalHoleWall;
 			break;
-		default:
-			break;
+		default: break;
 		}
 	}
 	else if (Hit.GetActor() && Hit.GetActor()->GetName().ToLower().Contains(TEXT("glass")))
@@ -700,27 +1144,11 @@ void UTreeTacticalComponent::SpawnCleanImpactFX(const FHitResult& Hit, bool bHit
 
 	if (ChosenFX)
 	{
-		UNiagaraFunctionLibrary::SpawnSystemAtLocation(
-			World,
-			ChosenFX,
-			Loc,
-			NormalRot,
-			FVector(0.14f),
-			true,
-			true,
-			ENCPoolMethod::None);
+		UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, ChosenFX, Loc, NormalRot, FVector(0.14f), true, true, ENCPoolMethod::None);
 	}
-
 	if (ChosenDecal)
 	{
-		const FRotator DecalRot = (-Hit.ImpactNormal).Rotation();
-		UGameplayStatics::SpawnDecalAtLocation(
-			World,
-			ChosenDecal,
-			FVector(2.0f, 1.4f, 1.4f),
-			Hit.ImpactPoint,
-			DecalRot,
-			15.0f);
+		UGameplayStatics::SpawnDecalAtLocation(World, ChosenDecal, FVector(2.0f, 1.4f, 1.4f), Hit.ImpactPoint, (-Hit.ImpactNormal).Rotation(), 15.0f);
 	}
 }
 
@@ -729,49 +1157,32 @@ void UTreeTacticalComponent::ExecuteShot()
 	ACharacter* Char = OwnerChar.Get();
 	UWorld* World = GetWorld();
 	APlayerController* PC = CachedPC.Get();
-	if (!Char || !World || !PC)
-	{
-		return;
-	}
+	if (!Char || !World || !PC) return;
 
 	TimeSinceLastShot = 0.0f;
 	CurrentAmmo = FMath::Max(0, CurrentAmmo - 1);
 
-	// 1. Get exact screen-center camera viewpoint
 	FVector CamLoc;
 	FRotator CamRot;
 	PC->GetPlayerViewPoint(CamLoc, CamRot);
 
-	// Apply tight stance/ADS spread cone
 	const float HalfAngleRad = FMath::DegreesToRadians(CurrentSpreadDegrees * 0.5f);
-	const FVector AimDir = (HalfAngleRad > 0.0001f)
-		? FMath::VRandCone(CamRot.Vector(), HalfAngleRad)
-		: CamRot.Vector();
-
+	const FVector AimDir = (HalfAngleRad > 0.0001f) ? FMath::VRandCone(CamRot.Vector(), HalfAngleRad) : CamRot.Vector();
 	const FVector TraceEnd = CamLoc + AimDir * MaxTraceRange;
 
 	FHitResult CamHit;
 	const bool bCamHit = TraceBallisticRay(CamLoc, TraceEnd, CamHit);
 	const FVector TargetPoint = bCamHit ? CamHit.ImpactPoint : TraceEnd;
 
-	// 2. Determine muzzle origin & verify line-of-sight from barrel to target
 	FVector MuzzleLoc = CamLoc + CamRot.Vector() * 45.0f;
 	if (GunMesh.IsValid() && GunMesh->IsVisible())
 	{
-		if (GunMesh->DoesSocketExist(FName("Muzzle")))
-		{
-			MuzzleLoc = GunMesh->GetSocketLocation(FName("Muzzle"));
-		}
-		else
-		{
-			MuzzleLoc = GunMesh->GetComponentLocation();
-		}
+		MuzzleLoc = GunMesh->DoesSocketExist(FName("Muzzle")) ? GunMesh->GetSocketLocation(FName("Muzzle")) : GunMesh->GetComponentLocation();
 	}
 
 	FHitResult FinalHit = CamHit;
 	bool bHasHit = bCamHit;
 
-	// Respect close cover (<100cm) right in front of the muzzle
 	FHitResult MuzzleHit;
 	const FVector MuzzleToTarget = (TargetPoint - MuzzleLoc);
 	const float DistToTarget = MuzzleToTarget.Size();
@@ -788,7 +1199,6 @@ void UTreeTacticalComponent::ExecuteShot()
 
 	const FVector FinalImpact = bHasHit ? FinalHit.ImpactPoint : TargetPoint;
 
-	// 3. Play sound & weapon fire montage
 	if (FireSound)
 	{
 		UGameplayStatics::PlaySoundAtLocation(World, FireSound, MuzzleLoc, 1.0f, FMath::FRandRange(0.96f, 1.04f));
@@ -801,19 +1211,38 @@ void UTreeTacticalComponent::ExecuteShot()
 		}
 	}
 
-	// 4. Draw clean realistic ballistic tracer streak (no BP_Bullet PointLights!)
 	DrawCleanTracer(MuzzleLoc, FinalImpact);
 
-	// 5. Deliver accurate damage + guaranteed 1-hit headshot + crystal-clear hit/kill tracking
 	if (bHasHit && FinalHit.GetActor())
 	{
 		AActor* HitActor = FinalHit.GetActor();
 		const bool bIsCombatTarget = HitActor->IsA<APawn>() || (HitActor->FindFunction(FName("TakeDamage")) != nullptr);
 
-		// Clean material-matched wall/metal/wood/glass impact puff + bullet hole decal
 		SpawnCleanImpactFX(FinalHit, bIsCombatTarget);
 
-		// Determine headshot: bone name OR physical surface "Head" (SurfaceType2) OR top 20% of character height
+		// Trigger Battlefield destruction on walls, cars, glass, barrels!
+		ATreeFragGrenade::TriggerTreeWorldDestructionOnActor(HitActor, FinalHit.ImpactPoint, AimDir, BaseDamage, false, this);
+
+		// Check if we hit a flying aircraft (Ka-52 / F-15E)!
+		if (UTreeAirTrafficSubsystem* AirSub = World->GetSubsystem<UTreeAirTrafficSubsystem>())
+		{
+			bool bAirDestroyed = false;
+			FString AirName;
+			if (AirSub->DamageAircraft(HitActor, BaseDamage, bAirDestroyed, AirName))
+			{
+				HitmarkerAlpha = 1.0f;
+				bLastHitCritical = bAirDestroyed;
+				HitFeedbackAlpha = 1.0f;
+				HitFeedbackText = bAirDestroyed ? TEXT("AIRCRAFT DOWN!") : TEXT("AIR HIT");
+				if (bAirDestroyed)
+				{
+					PushKillfeedMessage(FString::Printf(TEXT("YOU  [SHOT DOWN]  %s"), *AirName), true);
+				}
+				NotifyPlayerControllerHitmarker(bAirDestroyed);
+			}
+		}
+
+		// Headshot detection (guaranteed 1-hit kill no matter what gun!)
 		const FString BoneLower = FinalHit.BoneName.ToString().ToLower();
 		bool bHeadshot = BoneLower.Contains(TEXT("head")) || BoneLower.Contains(TEXT("neck"));
 		if (!bHeadshot && FinalHit.PhysMaterial.IsValid() && FinalHit.PhysMaterial->SurfaceType == SurfaceType2)
@@ -825,14 +1254,10 @@ void UTreeTacticalComponent::ExecuteShot()
 			if (const ACharacter* HitChar = Cast<ACharacter>(HitActor))
 			{
 				const float HeadZ = HitChar->GetActorLocation().Z + HitChar->GetSimpleCollisionHalfHeight() * 0.58f;
-				if (FinalHit.ImpactPoint.Z >= HeadZ)
-				{
-					bHeadshot = true;
-				}
+				if (FinalHit.ImpactPoint.Z >= HeadZ) bHeadshot = true;
 			}
 		}
 
-		// Headshots are ALWAYS a 1-hit kill no matter what gun!
 		const float FinalDamage = bHeadshot ? HeadshotInstantKillDamage : BaseDamage;
 		const bool bKilled = ApplyDamageToActor(HitActor, FinalHit, AimDir, FinalDamage, bHeadshot);
 
@@ -844,10 +1269,12 @@ void UTreeTacticalComponent::ExecuteShot()
 			if (bHeadshot)
 			{
 				HitFeedbackText = TEXT("HEADSHOT");
+				PushKillfeedMessage(TEXT("YOU  [HEADSHOT]  HOSTILE"), true);
 			}
 			else if (bKilled)
 			{
 				HitFeedbackText = TEXT("ELIMINATED");
+				PushKillfeedMessage(FString::Printf(TEXT("YOU  [%s]  HOSTILE"), *GetActiveWeaponName()), false);
 			}
 			else
 			{
@@ -857,7 +1284,6 @@ void UTreeTacticalComponent::ExecuteShot()
 		}
 	}
 
-	// 6. Controllable recoil kick (tighter when ADS / crouched / prone)
 	float RecoilScale = bIsADS ? 0.55f : 1.0f;
 	if (CurrentStance == ETreeStance::Crouching) RecoilScale *= 0.72f;
 	else if (CurrentStance == ETreeStance::Prone) RecoilScale *= 0.45f;
@@ -882,38 +1308,26 @@ bool UTreeTacticalComponent::IsActorAlreadyDead(AActor* Actor) const
 			Actor->ProcessEvent(DeadFn, DeadParams.GetData());
 			for (TFieldIterator<FBoolProperty> It(DeadFn); It; ++It)
 			{
-				if (It->GetPropertyValue_InContainer(DeadParams.GetData()))
-				{
-					return true;
-				}
+				if (It->GetPropertyValue_InContainer(DeadParams.GetData())) return true;
 			}
 		}
 	}
 	if (FBoolProperty* DeadProp = FindFProperty<FBoolProperty>(Actor->GetClass(), FName("IsDead?")))
 	{
-		if (DeadProp->GetPropertyValue_InContainer(Actor))
-		{
-			return true;
-		}
+		if (DeadProp->GetPropertyValue_InContainer(Actor)) return true;
 	}
 	return false;
 }
 
 bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResult& Hit, const FVector& ShotDir, float DamageAmount, bool bHeadshot)
 {
-	if (!HitActor)
-	{
-		return false;
-	}
+	if (!HitActor) return false;
 
 	const bool bWasDeadBefore = IsActorAlreadyDead(HitActor);
 	ACharacter* Char = OwnerChar.Get();
 	AController* InstigatorCtrl = Char ? Char->GetController() : nullptr;
-
-	// If headshot, force bone name to "head" so AI Blueprints that branch on Bone == "head" also trigger instant death
 	const FName EffectiveBone = bHeadshot ? FName(TEXT("head")) : Hit.BoneName;
 
-	// 1. Call TreeWorld / AIvsAISystem MyInterface::TakeDamage(Damage, Bone) via reflection
 	if (UFunction* TakeDmgFn = HitActor->FindFunction(FName("TakeDamage")))
 	{
 		TArray<uint8> Params;
@@ -921,37 +1335,26 @@ bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResu
 		for (TFieldIterator<FProperty> It(TakeDmgFn); It; ++It)
 		{
 			FProperty* Prop = *It;
-			if (!Prop || !(Prop->PropertyFlags & CPF_Parm) || (Prop->PropertyFlags & CPF_ReturnParm))
-			{
-				continue;
-			}
+			if (!Prop || !(Prop->PropertyFlags & CPF_Parm) || (Prop->PropertyFlags & CPF_ReturnParm)) continue;
 			const FString PName = Prop->GetName().ToLower();
 			if (PName.Contains(TEXT("damage")))
 			{
 				if (FDoubleProperty* DProp = CastField<FDoubleProperty>(Prop))
-				{
 					DProp->SetPropertyValue_InContainer(Params.GetData(), (double)DamageAmount);
-				}
 				else if (FFloatProperty* FProp = CastField<FFloatProperty>(Prop))
-				{
 					FProp->SetPropertyValue_InContainer(Params.GetData(), DamageAmount);
-				}
 			}
 			else if (PName.Contains(TEXT("bone")))
 			{
 				if (FNameProperty* NProp = CastField<FNameProperty>(Prop))
-				{
 					NProp->SetPropertyValue_InContainer(Params.GetData(), EffectiveBone);
-				}
 			}
 		}
 		HitActor->ProcessEvent(TakeDmgFn, Params.GetData());
 	}
 
-	// 2. Also apply standard UE PointDamage for physics/destructibles/cars/glass
 	UGameplayStatics::ApplyPointDamage(HitActor, DamageAmount, ShotDir, Hit, InstigatorCtrl, Char, nullptr);
 
-	// 3. Check if target died and credit player via BP_TreeHero2::TW Credit
 	const bool bIsDeadNow = IsActorAlreadyDead(HitActor);
 	if (!bWasDeadBefore && bIsDeadNow)
 	{
@@ -972,10 +1375,7 @@ bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResu
 void UTreeTacticalComponent::NotifyPlayerControllerHitmarker(bool bCritical)
 {
 	APlayerController* PC = CachedPC.Get();
-	if (!PC)
-	{
-		return;
-	}
+	if (!PC) return;
 	if (UFunction* FlashFn = PC->FindFunction(FName("FlashHitmarker")))
 	{
 		TArray<uint8> Params;
@@ -991,18 +1391,11 @@ void UTreeTacticalComponent::NotifyPlayerControllerHitmarker(bool bCritical)
 void UTreeTacticalComponent::UpdateStanceAndMovement(float DeltaTime)
 {
 	ACharacter* Char = OwnerChar.Get();
-	if (!Char)
-	{
-		return;
-	}
+	if (!Char) return;
 
-	// If player starts sprinting while crouched/prone, smoothly stand up if clear
 	if (IsOwnerSprinting() && CurrentStance != ETreeStance::Standing)
 	{
-		if (HasStandUpClearance(StandingHalfHeight))
-		{
-			CurrentStance = ETreeStance::Standing;
-		}
+		if (HasStandUpClearance(StandingHalfHeight)) CurrentStance = ETreeStance::Standing;
 	}
 
 	float TargetHalf = StandingHalfHeight;
@@ -1022,12 +1415,8 @@ void UTreeTacticalComponent::UpdateStanceAndMovement(float DeltaTime)
 		TargetSpeed = ProneWalkSpeed;
 	}
 
-	if (bIsADS)
-	{
-		TargetSpeed *= 0.68f;
-	}
+	if (bIsADS) TargetSpeed *= 0.68f;
 
-	// Smooth capsule resize while keeping feet planted on ground
 	const float PrevHalf = CurrentHalfHeight;
 	CurrentHalfHeight = FMath::FInterpTo(CurrentHalfHeight, TargetHalf, DeltaTime, 10.0f);
 	if (UCapsuleComponent* Cap = Char->GetCapsuleComponent())
@@ -1043,7 +1432,6 @@ void UTreeTacticalComponent::UpdateStanceAndMovement(float DeltaTime)
 		}
 	}
 
-	// Keep 3rd-person body mesh aligned with capsule bottom (and pitch body flat when prone)
 	if (BodyMesh.IsValid())
 	{
 		const float HalfDelta = StandingHalfHeight - CurrentHalfHeight;
@@ -1063,7 +1451,6 @@ void UTreeTacticalComponent::UpdateStanceAndMovement(float DeltaTime)
 		BodyMesh->SetRelativeRotation(BodyRot);
 	}
 
-	// Apply movement speed when crouched/prone/ADS (don't clobber sprint when standing & not ADS)
 	if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
 	{
 		if (CurrentStance != ETreeStance::Standing || bIsADS)
@@ -1079,15 +1466,10 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 {
 	ACharacter* Char = OwnerChar.Get();
 	APlayerController* PC = CachedPC.Get();
-	if (!Char || !FPSCamera.IsValid())
-	{
-		return;
-	}
+	if (!Char || !FPSCamera.IsValid()) return;
 
-	// Ensure FPS_Camera always follows full pitch/yaw control rotation so looking down keeps sights aligned
 	FPSCamera->bUsePawnControlRotation = true;
 
-	// Only modify FPSCamera FOV when ADS is active (preserve BP_TreeHero2's native Bodycam FOV when hipfiring!)
 	const float TargetADS = (bIsADS && !bIsReloading) ? 1.0f : 0.0f;
 	const float PrevADS = ADSAlpha;
 	ADSAlpha = FMath::FInterpTo(ADSAlpha, TargetADS, DeltaTime, ADSInterpSpeed);
@@ -1095,14 +1477,12 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 	{
 		if (PrevADS <= 0.001f && TargetADS > 0.5f)
 		{
-			// Capture whatever Bodycam FOV BP_TreeHero2 is currently using
 			HipFOV = FMath::Clamp(FPSCamera->FieldOfView, 75.0f, 115.0f);
 		}
 		const float DesiredFOV = FMath::Lerp(HipFOV, FMath::Max(52.0f, HipFOV * 0.62f), ADSAlpha);
 		FPSCamera->SetFieldOfView(DesiredFOV);
 	}
 
-	// Lean direction (-1 left, +1 right, 0 neutral); disabled while sprinting
 	float DesiredLean = 0.0f;
 	if (!IsOwnerSprinting())
 	{
@@ -1110,7 +1490,6 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 		else if (bLeanRightHeld && !bLeanLeftHeld) DesiredLean = 1.0f;
 	}
 
-	// Wall-clip check so leaning into cover stops cleanly
 	float AllowedLeanScale = 1.0f;
 	if (!FMath::IsNearlyZero(DesiredLean) && GetWorld())
 	{
@@ -1119,13 +1498,8 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 		FHitResult WallHit;
 		FCollisionQueryParams Params(SCENE_QUERY_STAT(TreeLeanCheck), false, Char);
 		const bool bBlocked = GetWorld()->SweepSingleByChannel(
-			WallHit,
-			EyeBase,
-			EyeBase + RightDir * (LeanOffsetDistance + 12.0f),
-			FQuat::Identity,
-			ECC_Visibility,
-			FCollisionShape::MakeSphere(12.0f),
-			Params);
+			WallHit, EyeBase, EyeBase + RightDir * (LeanOffsetDistance + 12.0f),
+			FQuat::Identity, ECC_Visibility, FCollisionShape::MakeSphere(12.0f), Params);
 		if (bBlocked)
 		{
 			AllowedLeanScale = FMath::Clamp((WallHit.Distance - 6.0f) / FMath::Max(1.0f, LeanOffsetDistance), 0.0f, 1.0f);
@@ -1134,8 +1508,6 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 
 	CurrentLeanAlpha = FMath::FInterpTo(CurrentLeanAlpha, DesiredLean * AllowedLeanScale, DeltaTime, LeanInterpSpeed);
 
-	// Only apply camera offset when crouched/prone OR leaning — when standing & neutral,
-	// leave FPSCamera completely untouched so BP_TreeHero2's Bodycam gait/bob/sway works 100% natively!
 	const float StanceDeltaZ = CurrentCameraZ - StandingCameraZ;
 	if (FMath::Abs(StanceDeltaZ) > 0.2f || FMath::Abs(CurrentLeanAlpha) > 0.005f)
 	{
@@ -1145,7 +1517,6 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 		FPSCamera->SetRelativeLocation(CamRelLoc);
 	}
 
-	// Also adjust 3rd-person SpringArm height & lean offset when in 3rd-person
 	if (SpringArm.IsValid())
 	{
 		FVector ArmLoc = SpringArm->GetRelativeLocation();
@@ -1156,7 +1527,6 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 		SpringArm->SocketOffset = SockOff;
 	}
 
-	// Apply smooth camera roll delta for lean (cleanly tracks delta so mouse look never drifts)
 	if (PC)
 	{
 		const float TargetRoll = CurrentLeanAlpha * LeanRollDegrees;
@@ -1173,17 +1543,12 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 
 void UTreeTacticalComponent::UpdateViewModelADS(float DeltaTime)
 {
-	if (!FPSCamera.IsValid() || !ArmsMesh.IsValid())
-	{
-		return;
-	}
+	if (!FPSCamera.IsValid() || !ArmsMesh.IsValid()) return;
 
-	// Reload dip visual feedback
 	const float TargetReloadTilt = bIsReloading ? 1.0f : 0.0f;
 	const float PrevReloadTilt = ReloadTiltAlpha;
 	ReloadTiltAlpha = FMath::FInterpTo(ReloadTiltAlpha, TargetReloadTilt, DeltaTime, 9.0f);
 
-	// Only touch SK_Arms during active ADS or reload — when neutral, leave BP_TreeHero2's native Bodycam pose 100% untouched!
 	if (ADSAlpha <= 0.001f && ReloadTiltAlpha <= 0.001f && PrevReloadTilt <= 0.001f)
 	{
 		return;
@@ -1194,33 +1559,21 @@ void UTreeTacticalComponent::UpdateViewModelADS(float DeltaTime)
 	const FVector ReloadOffset(-3.0f, 1.5f, -9.0f);
 	const FRotator ReloadRot(-16.0f, 6.0f, -18.0f);
 
-	const FVector TargetArmsLoc = BaseArmsRelLoc + ADSArmsOffset * ADSAlpha + ReloadOffset * ReloadTiltAlpha;
-	const FRotator TargetArmsRot = BaseArmsRelRot + ADSArmsRot * ADSAlpha + ReloadRot * ReloadTiltAlpha;
-
-	ArmsMesh->SetRelativeLocation(TargetArmsLoc);
-	ArmsMesh->SetRelativeRotation(TargetArmsRot);
+	ArmsMesh->SetRelativeLocation(BaseArmsRelLoc + ADSArmsOffset * ADSAlpha + ReloadOffset * ReloadTiltAlpha);
+	ArmsMesh->SetRelativeRotation(BaseArmsRelRot + ADSArmsRot * ADSAlpha + ReloadRot * ReloadTiltAlpha);
 }
 
 bool UTreeTacticalComponent::HasStandUpClearance(float TargetHalfHeight) const
 {
 	ACharacter* Char = OwnerChar.Get();
 	UWorld* World = GetWorld();
-	if (!Char || !World)
-	{
-		return true;
-	}
+	if (!Char || !World) return true;
 	UCapsuleComponent* Cap = Char->GetCapsuleComponent();
-	if (!Cap)
-	{
-		return true;
-	}
+	if (!Cap) return true;
 
 	const float Radius = FMath::Max(10.0f, Cap->GetUnscaledCapsuleRadius() - 4.0f);
 	const float ExtraHeight = (TargetHalfHeight - CurrentHalfHeight) * 2.0f;
-	if (ExtraHeight <= 1.0f)
-	{
-		return true;
-	}
+	if (ExtraHeight <= 1.0f) return true;
 
 	const FVector Start = Char->GetActorLocation() + FVector(0.0f, 0.0f, CurrentHalfHeight - Radius);
 	const FVector End = Start + FVector(0.0f, 0.0f, ExtraHeight + 6.0f);

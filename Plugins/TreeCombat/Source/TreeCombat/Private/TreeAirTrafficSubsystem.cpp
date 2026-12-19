@@ -6,6 +6,8 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
+#include "NiagaraFunctionLibrary.h"
+#include "NiagaraSystem.h"
 
 bool UTreeAirTrafficSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 {
@@ -30,6 +32,30 @@ bool UTreeAirTrafficSubsystem::IsAlreadyTracked(const AActor* Actor) const
 	return false;
 }
 
+bool UTreeAirTrafficSubsystem::DamageAircraft(AActor* HitActor, float DamageAmount, bool& bOutDestroyed, FString& OutAircraftName)
+{
+	bOutDestroyed = false;
+	if (!HitActor) return false;
+
+	for (FTreeFlightAgent& Agent : FlightAgents)
+	{
+		if (Agent.Actor.Get() == HitActor && !Agent.bCrashing && Agent.RespawnTimer <= 0.0f)
+		{
+			OutAircraftName = Agent.bIsJet ? TEXT("F-15E STRIKE EAGLE") : TEXT("KA-52 ATTACK HELI");
+			Agent.HullHP = FMath::Max(0.0f, Agent.HullHP - DamageAmount);
+			if (Agent.HullHP <= 0.0f)
+			{
+				Agent.bCrashing = true;
+				Agent.CrashElapsed = 0.0f;
+				Agent.CrashVelocity = HitActor->GetActorForwardVector() * (Agent.bIsJet ? 2800.0f : 1100.0f) + FVector(0.0f, 0.0f, -650.0f);
+				bOutDestroyed = true;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 {
 	UWorld* World = GetWorld();
@@ -38,7 +64,11 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 		return;
 	}
 
-	// Prune any streamed-out or destroyed actors
+	if (!CrashExplosionFX)
+	{
+		CrashExplosionFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bullet_Impact_Hit/Prefabs/Granade_Impact/Fx_Granader_Impact_01.Fx_Granader_Impact_01"));
+	}
+
 	FlightAgents.RemoveAll([](const FTreeFlightAgent& A) { return !A.Actor.IsValid(); });
 
 	for (TActorIterator<AActor> It(World); It; ++It)
@@ -53,7 +83,6 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 		const FString ObjName = Actor->GetName().ToLower();
 		const FString Combined = ClassName + TEXT(" ") + ObjName;
 
-		// Skip blocking volumes or companion drones that already have their own AI
 		if (Combined.Contains(TEXT("blockingvolume")) || Combined.Contains(TEXT("companion")) || Combined.Contains(TEXT("water_plane")))
 		{
 			continue;
@@ -62,7 +91,6 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 		bool bIsJet = Combined.Contains(TEXT("f15")) || Combined.Contains(TEXT("fighter")) || Combined.Contains(TEXT("uav_plane"));
 		bool bIsHeli = Combined.Contains(TEXT("ka52")) || Combined.Contains(TEXT("heli"));
 
-		// Also inspect SkeletalMeshComponent asset names in case it's a raw SkeletalMeshActor (like SK_West_Fighter_F15E)
 		if (!bIsJet && !bIsHeli)
 		{
 			if (USkeletalMeshComponent* Skel = Actor->FindComponentByClass<USkeletalMeshComponent>())
@@ -87,7 +115,6 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 			continue;
 		}
 
-		// Ensure root component is movable and disable physics simulation so flight path is silky smooth
 		if (USceneComponent* Root = Actor->GetRootComponent())
 		{
 			Root->SetMobility(EComponentMobility::Movable);
@@ -95,6 +122,7 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 			{
 				Prim->SetSimulatePhysics(false);
 				Prim->SetEnableGravity(false);
+				Prim->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 			}
 		}
 
@@ -107,26 +135,28 @@ void UTreeAirTrafficSubsystem::ScanForAirVehicles()
 
 		if (bIsJet)
 		{
-			// Wide, fast, dramatic fighter jet racetrack high over the city
 			Agent.OrbitRadiusX = 28000.0f;
 			Agent.OrbitRadiusY = 18000.0f;
 			Agent.BaseAltitude = FMath::Max(StartLoc.Z, 7500.0f);
 			Agent.AltitudeWave = 600.0f;
-			Agent.AngularSpeed = 0.18f; // ~4500 cm/s cruising speed
+			Agent.AngularSpeed = 0.18f;
 			Agent.BankMultiplier = 1.0f;
+			Agent.MaxHullHP = 350.0f;
+			Agent.HullHP = 350.0f;
 			Agent.OrbitCenter = FVector(StartLoc.X - Agent.OrbitRadiusX * FMath::Cos(Agent.Phase),
 			                            StartLoc.Y - Agent.OrbitRadiusY * FMath::Sin(Agent.Phase),
 			                            Agent.BaseAltitude);
 		}
 		else
 		{
-			// Lower-altitude tactical Ka-52 attack helicopter patrol circuit
 			Agent.OrbitRadiusX = 11000.0f;
 			Agent.OrbitRadiusY = 8500.0f;
 			Agent.BaseAltitude = FMath::Max(StartLoc.Z, 3200.0f);
 			Agent.AltitudeWave = 180.0f;
-			Agent.AngularSpeed = 0.13f; // ~1250 cm/s patrol speed
+			Agent.AngularSpeed = 0.13f;
 			Agent.BankMultiplier = 0.65f;
+			Agent.MaxHullHP = 220.0f;
+			Agent.HullHP = 220.0f;
 			Agent.OrbitCenter = FVector(StartLoc.X - Agent.OrbitRadiusX * FMath::Cos(Agent.Phase),
 			                            StartLoc.Y - Agent.OrbitRadiusY * FMath::Sin(Agent.Phase),
 			                            Agent.BaseAltitude);
@@ -148,13 +178,14 @@ void UTreeAirTrafficSubsystem::Tick(float DeltaTime)
 		return;
 	}
 
-	// Periodically scan for newly streamed-in World Partition air vehicles
 	ScanTimer -= DeltaTime;
 	if (ScanTimer <= 0.0f)
 	{
 		ScanForAirVehicles();
 		ScanTimer = 2.0f;
 	}
+
+	UWorld* World = GetWorld();
 
 	for (FTreeFlightAgent& Agent : FlightAgents)
 	{
@@ -164,9 +195,45 @@ void UTreeAirTrafficSubsystem::Tick(float DeltaTime)
 			continue;
 		}
 
+		// Handle respawn cooldown after being shot down
+		if (Agent.RespawnTimer > 0.0f)
+		{
+			Agent.RespawnTimer -= DeltaTime;
+			if (Agent.RespawnTimer <= 0.0f)
+			{
+				Agent.HullHP = Agent.MaxHullHP;
+				Agent.bCrashing = false;
+				Actor->SetActorHiddenInGame(false);
+			}
+			continue;
+		}
+
+		// Dramatic spiraling crash sequence when shot down!
+		if (Agent.bCrashing)
+		{
+			Agent.CrashElapsed += DeltaTime;
+			Agent.CrashVelocity.Z -= 980.0f * DeltaTime;
+			const FVector NextLoc = Actor->GetActorLocation() + Agent.CrashVelocity * DeltaTime;
+			FRotator SpinRot = Actor->GetActorRotation();
+			SpinRot.Roll += 160.0f * DeltaTime;
+			SpinRot.Pitch = FMath::Clamp(SpinRot.Pitch - 28.0f * DeltaTime, -65.0f, 15.0f);
+			Actor->SetActorLocationAndRotation(NextLoc, SpinRot, false, nullptr, ETeleportType::TeleportPhysics);
+
+			if (Agent.CrashElapsed >= 3.2f || NextLoc.Z < 300.0f)
+			{
+				if (World && CrashExplosionFX)
+				{
+					UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, CrashExplosionFX, NextLoc, FRotator::ZeroRotator, FVector(3.2f), true, true, ENCPoolMethod::None);
+				}
+				Actor->SetActorHiddenInGame(true);
+				Agent.bCrashing = false;
+				Agent.RespawnTimer = 25.0f;
+			}
+			continue;
+		}
+
 		Agent.Phase = FMath::Fmod(Agent.Phase + Agent.AngularSpeed * DeltaTime, UE_TWO_PI);
 
-		// Compute smooth elliptical patrol position + gentle altitude wave
 		const float CosP = FMath::Cos(Agent.Phase);
 		const float SinP = FMath::Sin(Agent.Phase);
 		const FVector NewLoc(
@@ -174,7 +241,6 @@ void UTreeAirTrafficSubsystem::Tick(float DeltaTime)
 			Agent.OrbitCenter.Y + Agent.OrbitRadiusY * SinP,
 			Agent.BaseAltitude + FMath::Sin(Agent.Phase * 2.0f) * Agent.AltitudeWave);
 
-		// Analytical tangent velocity for silky-smooth heading
 		const FVector Vel(
 			-Agent.OrbitRadiusX * SinP * Agent.AngularSpeed,
 			Agent.OrbitRadiusY * CosP * Agent.AngularSpeed,
@@ -185,7 +251,6 @@ void UTreeAirTrafficSubsystem::Tick(float DeltaTime)
 
 		if (Agent.bIsJet)
 		{
-			// Fighter jet banks naturally into the turn
 			const float TurnCurvature = (Agent.OrbitRadiusX * Agent.OrbitRadiusY) /
 				FMath::Pow(FMath::Square(Agent.OrbitRadiusX * SinP) + FMath::Square(Agent.OrbitRadiusY * CosP), 1.5f);
 			const float BankDeg = FMath::Clamp(TurnCurvature * 420000.0f * Agent.BankMultiplier, 14.0f, 38.0f);
@@ -193,7 +258,6 @@ void UTreeAirTrafficSubsystem::Tick(float DeltaTime)
 		}
 		else
 		{
-			// Helicopter pitches slightly nose-down for forward thrust and banks gently
 			TargetRot.Pitch = FMath::Clamp(TargetRot.Pitch - 7.5f, -15.0f, 10.0f);
 			TargetRot.Roll = -14.0f * Agent.BankMultiplier;
 		}

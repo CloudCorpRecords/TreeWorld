@@ -5,10 +5,12 @@
 #include "TreeTacticalComponent.generated.h"
 
 class ACharacter;
+class ACameraActor;
 class APlayerController;
 class UCameraComponent;
 class USkeletalMeshComponent;
 class USpringArmComponent;
+class USpotLightComponent;
 class USoundBase;
 class UAnimMontage;
 class UNiagaraSystem;
@@ -24,9 +26,29 @@ enum class ETreeStance : uint8
 	Prone UMETA(DisplayName = "Prone")
 };
 
+struct FTreeKillfeedEntry
+{
+	FString Text;
+	bool bHighlight = false;
+	float TimeRemaining = 5.0f;
+};
+
+struct FTreeWeaponSlotState
+{
+	FString Name;
+	int32 MagSize = 30;
+	int32 CurAmmo = 30;
+	int32 ResAmmo = 150;
+	int32 MaxRes = 240;
+	float FireRate = 0.13f;
+	float ReloadTime = 1.85f;
+	float BodyDmg = 35.0f;
+	bool bFullAuto = true;
+};
+
 /**
- * Tactical FPS combat, ammo/reload, true ADS iron-sight alignment,
- * accurate camera-to-muzzle ballistics, crouch/prone/lean, and tactical HUD.
+ * Battlefield x Bodycam Tactical Combat, Drivable Vehicles, Frag Grenades,
+ * Full Destruction Triggers, Weapon Slots, Tactical Flashlight, and Bodycam HUD.
  */
 UCLASS(ClassGroup = (TreeCombat), meta = (BlueprintSpawnableComponent))
 class TREECOMBAT_API UTreeTacticalComponent : public UActorComponent
@@ -67,6 +89,12 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TreeCombat|Weapon")
 	float MaxTraceRange = 25000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TreeCombat|Weapon")
+	int32 FragGrenades = 3;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TreeCombat|Weapon")
+	int32 MaxFragGrenades = 3;
 
 	// --- ADS Settings ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TreeCombat|ADS")
@@ -135,6 +163,21 @@ public:
 	void RefillAllAmmo();
 
 	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
+	void ThrowFragGrenade();
+
+	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
+	void ToggleFlashlight();
+
+	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
+	void ToggleFireMode();
+
+	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
+	void SelectWeaponSlot(int32 SlotIndex);
+
+	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
+	void ToggleEnterExitVehicle();
+
+	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
 	void StartADS();
 
 	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
@@ -149,6 +192,11 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TreeCombat")
 	void SetStance(ETreeStance NewStance);
 
+	void PushKillfeedMessage(const FString& Message, bool bHighlight = false);
+	void OnExplosionHitCombatant(AActor* HitActor);
+	void AddCameraImpulse(float Strength);
+
+	// --- HUD Getters ---
 	UFUNCTION(BlueprintPure, Category = "TreeCombat")
 	ETreeStance GetCurrentStance() const { return CurrentStance; }
 
@@ -185,15 +233,45 @@ public:
 	UFUNCTION(BlueprintPure, Category = "TreeCombat")
 	float GetHitFeedbackAlpha() const { return HitFeedbackAlpha; }
 
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	FString GetActiveWeaponName() const;
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	bool IsFullAutoMode() const { return bFullAutoMode; }
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	bool IsFlashlightOn() const { return bFlashlightOn; }
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	float GetDamageFlashAlpha() const { return DamageFlashAlpha; }
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	bool IsDrivingVehicle() const { return bDrivingVehicle; }
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	bool HasNearbyVehiclePrompt() const { return !bDrivingVehicle && NearbyVehicle.IsValid(); }
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	float GetVehicleSpeedKmh() const { return FMath::Abs(VehicleForwardSpeed) * 0.036f; }
+
+	UFUNCTION(BlueprintPure, Category = "TreeCombat")
+	float GetVehicleHullPercent() const { return FMath::Clamp(VehicleHullHP / FMath::Max(1.0f, VehicleMaxHullHP), 0.0f, 1.0f); }
+
+	const TArray<FTreeKillfeedEntry>& GetKillfeed() const { return Killfeed; }
+
 private:
 	void CacheOwnerComponents();
 	void TryBindInputs();
 	void CreateTacticalHUD();
 	void RemoveTacticalHUD();
+	void InitWeaponSlots();
 	bool TraceBallisticRay(const FVector& Start, const FVector& End, FHitResult& OutHit) const;
 	void SpawnCleanImpactFX(const FHitResult& Hit, bool bHitCombatant) const;
 	void DrawCleanTracer(const FVector& Start, const FVector& End) const;
 
+	void SelectSlot1() { SelectWeaponSlot(0); }
+	void SelectSlot2() { SelectWeaponSlot(1); }
+	void SelectSlot3() { SelectWeaponSlot(2); }
 	void StartCrouchHold();
 	void StopCrouchHold();
 	void OnLeanLeftPressed();
@@ -201,12 +279,18 @@ private:
 	void OnLeanRightPressed();
 	void OnLeanRightReleased();
 	void OnJumpPressed();
+	void ToggleVehicleCameraView();
 
 	void ExecuteShot();
 	void FinishReload();
 	void UpdateStanceAndMovement(float DeltaTime);
 	void UpdateCameraADSAndLean(float DeltaTime);
 	void UpdateViewModelADS(float DeltaTime);
+	void UpdateVehicleDetectionAndDriving(float DeltaTime);
+	void EnterVehicle(AActor* VehicleActor);
+	void ExitVehicle();
+	bool IsDrivableVehicleActor(AActor* Actor) const;
+	void UpdatePlayerDamageFlash(float DeltaTime);
 	bool ApplyDamageToActor(AActor* HitActor, const FHitResult& Hit, const FVector& ShotDir, float DamageAmount, bool bHeadshot);
 	void NotifyPlayerControllerHitmarker(bool bCritical);
 	void CheckRespawnAmmoReset();
@@ -224,6 +308,9 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> GunMesh;
 	TWeakObjectPtr<USkeletalMeshComponent> ViewModelMesh;
 	TWeakObjectPtr<USkeletalMeshComponent> BodyMesh;
+
+	UPROPERTY()
+	TObjectPtr<USpotLightComponent> TacticalFlashlight;
 
 	UPROPERTY()
 	TObjectPtr<USoundBase> FireSound;
@@ -267,8 +354,13 @@ private:
 	bool bArmsAttachedToFPSCam = false;
 	bool bGunAttachedToArms = false;
 	bool bGunAttachedToFPSCam = false;
-	bool bComputedADSCalibration = false;
-	FVector CalibratedADSArmsOffset = FVector::ZeroVector;
+
+	// Weapon slots & fire mode
+	TArray<FTreeWeaponSlotState> WeaponSlots;
+	int32 ActiveWeaponSlot = 0;
+	bool bFullAutoMode = true;
+	bool bSemiTriggerConsumed = false;
+	bool bFlashlightOn = false;
 
 	// Input state
 	bool bInputsBound = false;
@@ -290,8 +382,22 @@ private:
 	FString HitFeedbackText;
 	float HitFeedbackAlpha = 0.0f;
 	bool bWasDeadLastFrame = false;
+	float LastKnownHealth = 100.0f;
+	float DamageFlashAlpha = 0.0f;
 	FString StatusBanner;
 	float StatusBannerTimer = 0.0f;
+	TArray<FTreeKillfeedEntry> Killfeed;
+
+	// Vehicle driving state
+	float VehicleScanTimer = 0.0f;
+	TWeakObjectPtr<AActor> NearbyVehicle;
+	bool bDrivingVehicle = false;
+	bool bVehicleCockpitCam = false;
+	TWeakObjectPtr<AActor> DrivenVehicle;
+	TWeakObjectPtr<ACameraActor> VehicleCamera;
+	float VehicleForwardSpeed = 0.0f;
+	float VehicleHullHP = 250.0f;
+	float VehicleMaxHullHP = 250.0f;
 
 	// Stance & camera interpolation
 	ETreeStance CurrentStance = ETreeStance::Standing;

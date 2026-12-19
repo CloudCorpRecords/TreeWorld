@@ -4,6 +4,8 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "TreeAirTrafficSubsystem.generated.h"
 
+class UNiagaraSystem;
+
 USTRUCT()
 struct FTreeFlightAgent
 {
@@ -22,12 +24,21 @@ struct FTreeFlightAgent
 	float YawOffsetDeg = 0.0f;
 	FVector LastLocation = FVector::ZeroVector;
 	bool bInitialized = false;
+
+	// Combat / destruction state
+	float HullHP = 300.0f;
+	float MaxHullHP = 300.0f;
+	bool bCrashing = false;
+	float CrashElapsed = 0.0f;
+	FVector CrashVelocity = FVector::ZeroVector;
+	float RespawnTimer = 0.0f;
 };
 
 /**
  * Automatically animates static/showcase air vehicles (F-15E fighter jets,
  * Ka-52 helicopters, UAVs) in any loaded game world so they genuinely fly
- * smooth banked patrol circuits over the city with minimal CPU cost.
+ * smooth banked patrol circuits over the city AND react to player gunfire
+ * (smoking/crashing/exploding when shot down, then respawning).
  */
 UCLASS()
 class TREECOMBAT_API UTreeAirTrafficSubsystem : public UTickableWorldSubsystem
@@ -42,12 +53,18 @@ public:
 	UFUNCTION(BlueprintPure, Category = "TreeCombat|Air")
 	int32 GetActiveAircraftCount() const { return FlightAgents.Num(); }
 
+	/** Apply ballistic/explosive damage to a tracked aircraft. Returns true if it was shot down! */
+	bool DamageAircraft(AActor* HitActor, float DamageAmount, bool& bOutDestroyed, FString& OutAircraftName);
+
 private:
 	void ScanForAirVehicles();
 	bool IsAlreadyTracked(const AActor* Actor) const;
 
 	UPROPERTY()
 	TArray<FTreeFlightAgent> FlightAgents;
+
+	UPROPERTY()
+	TObjectPtr<UNiagaraSystem> CrashExplosionFX;
 
 	float ScanTimer = 0.0f;
 };
