@@ -1534,8 +1534,19 @@ void UTreeTacticalComponent::UpdateCameraADSAndLean(float DeltaTime)
 		{
 			HipFOV = FMath::Clamp(FPSCamera->FieldOfView, 75.0f, 115.0f);
 		}
-		const float DesiredFOV = FMath::Lerp(HipFOV, FMath::Max(52.0f, HipFOV * 0.62f), ADSAlpha);
+		const float DesiredFOV = FMath::Lerp(HipFOV, FMath::Max(54.0f, HipFOV * 0.68f), ADSAlpha);
 		FPSCamera->SetFieldOfView(DesiredFOV);
+		if (PC && PC->PlayerCameraManager)
+		{
+			if (ADSAlpha > 0.01f)
+			{
+				PC->PlayerCameraManager->SetFOV(DesiredFOV);
+			}
+			else if (PrevADS > 0.01f)
+			{
+				PC->PlayerCameraManager->UnlockFOV();
+			}
+		}
 	}
 
 	float DesiredLean = 0.0f;
@@ -1609,8 +1620,10 @@ void UTreeTacticalComponent::UpdateViewModelADS(float DeltaTime)
 		return;
 	}
 
-	const FVector ADSArmsOffset(0.0f, -4.5f, 2.2f);
-	const FRotator ADSArmsRot(0.0f, 0.0f, -3.5f);
+	// Push arms slightly FORWARD (+X) so the camo shoulder moves AWAY from the lens (zero clipping)
+	// while gently raising the sights into the zoomed FOV eye-line.
+	const FVector ADSArmsOffset(4.0f, -0.5f, 2.8f);
+	const FRotator ADSArmsRot(0.0f, 0.0f, 0.0f);
 	const FVector ReloadOffset(-3.0f, 1.5f, -9.0f);
 	const FRotator ReloadRot(-16.0f, 6.0f, -18.0f);
 
