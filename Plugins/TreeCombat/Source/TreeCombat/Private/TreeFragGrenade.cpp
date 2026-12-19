@@ -94,11 +94,26 @@ void ATreeFragGrenade::TriggerTreeWorldDestructionOnActor(
 
 	auto InvokeZeroArgEvent = [](AActor* Actor, const FName& EventName) -> bool
 	{
+		if (!IsValid(Actor)) return false;
 		if (UFunction* Fn = Actor->FindFunction(EventName))
 		{
-			TArray<uint8> Params;
-			Params.SetNumZeroed(Fn->ParmsSize);
-			Actor->ProcessEvent(Fn, Params.GetData());
+			if (Fn->ParmsSize == 0)
+			{
+				Actor->ProcessEvent(Fn, nullptr);
+				return true;
+			}
+			void* Buf = FMemory::Malloc(Fn->ParmsSize, FMath::Max<uint32>(16, Fn->GetMinAlignment()));
+			FMemory::Memzero(Buf, Fn->ParmsSize);
+			for (TFieldIterator<FProperty> It(Fn); It && (It->PropertyFlags & CPF_Parm); ++It)
+			{
+				It->InitializeValue_InContainer(Buf);
+			}
+			Actor->ProcessEvent(Fn, Buf);
+			for (TFieldIterator<FProperty> It(Fn); It && (It->PropertyFlags & CPF_Parm); ++It)
+			{
+				It->DestroyValue_InContainer(Buf);
+			}
+			FMemory::Free(Buf);
 			return true;
 		}
 		return false;
@@ -281,22 +296,38 @@ void ATreeFragGrenade::Detonate()
 			{
 				if (UFunction* TakeDmgFn = HitActor->FindFunction(FName("TakeDamage")))
 				{
-					TArray<uint8> Params;
-					Params.SetNumZeroed(TakeDmgFn->ParmsSize);
-					for (TFieldIterator<FProperty> It(TakeDmgFn); It; ++It)
+					if (TakeDmgFn->ParmsSize == 0)
 					{
-						FProperty* Prop = *It;
-						if (!Prop || !(Prop->PropertyFlags & CPF_Parm) || (Prop->PropertyFlags & CPF_ReturnParm)) continue;
-						const FString PName = Prop->GetName().ToLower();
-						if (PName.Contains(TEXT("damage")))
-						{
-							if (FDoubleProperty* DProp = CastField<FDoubleProperty>(Prop))
-								DProp->SetPropertyValue_InContainer(Params.GetData(), (double)BlastDmg);
-							else if (FFloatProperty* FProp = CastField<FFloatProperty>(Prop))
-								FProp->SetPropertyValue_InContainer(Params.GetData(), BlastDmg);
-						}
+						HitActor->ProcessEvent(TakeDmgFn, nullptr);
 					}
-					HitActor->ProcessEvent(TakeDmgFn, Params.GetData());
+					else
+					{
+						void* Buf = FMemory::Malloc(TakeDmgFn->ParmsSize, FMath::Max<uint32>(16, TakeDmgFn->GetMinAlignment()));
+						FMemory::Memzero(Buf, TakeDmgFn->ParmsSize);
+						for (TFieldIterator<FProperty> It(TakeDmgFn); It && (It->PropertyFlags & CPF_Parm); ++It)
+						{
+							It->InitializeValue_InContainer(Buf);
+						}
+						for (TFieldIterator<FProperty> It(TakeDmgFn); It && (It->PropertyFlags & CPF_Parm); ++It)
+						{
+							FProperty* Prop = *It;
+							if (!Prop || (Prop->PropertyFlags & CPF_ReturnParm)) continue;
+							const FString PName = Prop->GetName().ToLower();
+							if (PName.Contains(TEXT("damage")))
+							{
+								if (FDoubleProperty* DProp = CastField<FDoubleProperty>(Prop))
+									DProp->SetPropertyValue_InContainer(Buf, (double)BlastDmg);
+								else if (FFloatProperty* FProp = CastField<FFloatProperty>(Prop))
+									FProp->SetPropertyValue_InContainer(Buf, BlastDmg);
+							}
+						}
+						HitActor->ProcessEvent(TakeDmgFn, Buf);
+						for (TFieldIterator<FProperty> It(TakeDmgFn); It && (It->PropertyFlags & CPF_Parm); ++It)
+						{
+							It->DestroyValue_InContainer(Buf);
+						}
+						FMemory::Free(Buf);
+					}
 				}
 
 				if (InstComp)

@@ -335,9 +335,19 @@ void UTreeTacticalComponent::OnExplosionHitCombatant(AActor* HitActor)
 		{
 			if (UFunction* CreditFn = Char->FindFunction(FName("TW Credit")))
 			{
-				TArray<uint8> CreditParams;
-				CreditParams.SetNumZeroed(CreditFn->ParmsSize);
-				Char->ProcessEvent(CreditFn, CreditParams.GetData());
+				if (CreditFn->ParmsSize == 0)
+				{
+					Char->ProcessEvent(CreditFn, nullptr);
+				}
+				else
+				{
+					void* Buf = FMemory::Malloc(CreditFn->ParmsSize, FMath::Max<uint32>(16, CreditFn->GetMinAlignment()));
+					FMemory::Memzero(Buf, CreditFn->ParmsSize);
+					for (TFieldIterator<FProperty> It(CreditFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->InitializeValue_InContainer(Buf);
+					Char->ProcessEvent(CreditFn, Buf);
+					for (TFieldIterator<FProperty> It(CreditFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->DestroyValue_InContainer(Buf);
+					FMemory::Free(Buf);
+				}
 			}
 		}
 	}
@@ -551,9 +561,19 @@ void UTreeTacticalComponent::EnterVehicle(AActor* VehicleActor)
 	// Trigger native motor start audio if it's a BP_StreetTransport
 	if (UFunction* StartFn = VehicleActor->FindFunction(FName("TW Motor Start")))
 	{
-		TArray<uint8> Params;
-		Params.SetNumZeroed(StartFn->ParmsSize);
-		VehicleActor->ProcessEvent(StartFn, Params.GetData());
+		if (StartFn->ParmsSize == 0)
+		{
+			VehicleActor->ProcessEvent(StartFn, nullptr);
+		}
+		else
+		{
+			void* Buf = FMemory::Malloc(StartFn->ParmsSize, FMath::Max<uint32>(16, StartFn->GetMinAlignment()));
+			FMemory::Memzero(Buf, StartFn->ParmsSize);
+			for (TFieldIterator<FProperty> It(StartFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->InitializeValue_InContainer(Buf);
+			VehicleActor->ProcessEvent(StartFn, Buf);
+			for (TFieldIterator<FProperty> It(StartFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->DestroyValue_InContainer(Buf);
+			FMemory::Free(Buf);
+		}
 	}
 
 	PushKillfeedMessage(TEXT("ENTERED VEHICLE  [WASD] DRIVE  [F] EXIT"), false);
@@ -1298,18 +1318,23 @@ void UTreeTacticalComponent::ExecuteShot()
 
 bool UTreeTacticalComponent::IsActorAlreadyDead(AActor* Actor) const
 {
-	if (!Actor) return false;
+	if (!IsValid(Actor)) return false;
 	if (UFunction* DeadFn = Actor->FindFunction(FName("CheckIfIsDead")))
 	{
 		if (DeadFn->ParmsSize > 0)
 		{
-			TArray<uint8> DeadParams;
-			DeadParams.SetNumZeroed(DeadFn->ParmsSize);
-			Actor->ProcessEvent(DeadFn, DeadParams.GetData());
-			for (TFieldIterator<FBoolProperty> It(DeadFn); It; ++It)
+			bool bDeadResult = false;
+			void* Buf = FMemory::Malloc(DeadFn->ParmsSize, FMath::Max<uint32>(16, DeadFn->GetMinAlignment()));
+			FMemory::Memzero(Buf, DeadFn->ParmsSize);
+			for (TFieldIterator<FProperty> It(DeadFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->InitializeValue_InContainer(Buf);
+			Actor->ProcessEvent(DeadFn, Buf);
+			for (TFieldIterator<FBoolProperty> It(DeadFn); It && (It->PropertyFlags & CPF_Parm); ++It)
 			{
-				if (It->GetPropertyValue_InContainer(DeadParams.GetData())) return true;
+				if (It->GetPropertyValue_InContainer(Buf)) { bDeadResult = true; break; }
 			}
+			for (TFieldIterator<FProperty> It(DeadFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->DestroyValue_InContainer(Buf);
+			FMemory::Free(Buf);
+			if (bDeadResult) return true;
 		}
 	}
 	if (FBoolProperty* DeadProp = FindFProperty<FBoolProperty>(Actor->GetClass(), FName("IsDead?")))
@@ -1321,7 +1346,7 @@ bool UTreeTacticalComponent::IsActorAlreadyDead(AActor* Actor) const
 
 bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResult& Hit, const FVector& ShotDir, float DamageAmount, bool bHeadshot)
 {
-	if (!HitActor) return false;
+	if (!IsValid(HitActor)) return false;
 
 	const bool bWasDeadBefore = IsActorAlreadyDead(HitActor);
 	ACharacter* Char = OwnerChar.Get();
@@ -1330,27 +1355,37 @@ bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResu
 
 	if (UFunction* TakeDmgFn = HitActor->FindFunction(FName("TakeDamage")))
 	{
-		TArray<uint8> Params;
-		Params.SetNumZeroed(TakeDmgFn->ParmsSize);
-		for (TFieldIterator<FProperty> It(TakeDmgFn); It; ++It)
+		if (TakeDmgFn->ParmsSize == 0)
 		{
-			FProperty* Prop = *It;
-			if (!Prop || !(Prop->PropertyFlags & CPF_Parm) || (Prop->PropertyFlags & CPF_ReturnParm)) continue;
-			const FString PName = Prop->GetName().ToLower();
-			if (PName.Contains(TEXT("damage")))
-			{
-				if (FDoubleProperty* DProp = CastField<FDoubleProperty>(Prop))
-					DProp->SetPropertyValue_InContainer(Params.GetData(), (double)DamageAmount);
-				else if (FFloatProperty* FProp = CastField<FFloatProperty>(Prop))
-					FProp->SetPropertyValue_InContainer(Params.GetData(), DamageAmount);
-			}
-			else if (PName.Contains(TEXT("bone")))
-			{
-				if (FNameProperty* NProp = CastField<FNameProperty>(Prop))
-					NProp->SetPropertyValue_InContainer(Params.GetData(), EffectiveBone);
-			}
+			HitActor->ProcessEvent(TakeDmgFn, nullptr);
 		}
-		HitActor->ProcessEvent(TakeDmgFn, Params.GetData());
+		else
+		{
+			void* Buf = FMemory::Malloc(TakeDmgFn->ParmsSize, FMath::Max<uint32>(16, TakeDmgFn->GetMinAlignment()));
+			FMemory::Memzero(Buf, TakeDmgFn->ParmsSize);
+			for (TFieldIterator<FProperty> It(TakeDmgFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->InitializeValue_InContainer(Buf);
+			for (TFieldIterator<FProperty> It(TakeDmgFn); It && (It->PropertyFlags & CPF_Parm); ++It)
+			{
+				FProperty* Prop = *It;
+				if (!Prop || (Prop->PropertyFlags & CPF_ReturnParm)) continue;
+				const FString PName = Prop->GetName().ToLower();
+				if (PName.Contains(TEXT("damage")))
+				{
+					if (FDoubleProperty* DProp = CastField<FDoubleProperty>(Prop))
+						DProp->SetPropertyValue_InContainer(Buf, (double)DamageAmount);
+					else if (FFloatProperty* FProp = CastField<FFloatProperty>(Prop))
+						FProp->SetPropertyValue_InContainer(Buf, DamageAmount);
+				}
+				else if (PName.Contains(TEXT("bone")))
+				{
+					if (FNameProperty* NProp = CastField<FNameProperty>(Prop))
+						NProp->SetPropertyValue_InContainer(Buf, EffectiveBone);
+				}
+			}
+			HitActor->ProcessEvent(TakeDmgFn, Buf);
+			for (TFieldIterator<FProperty> It(TakeDmgFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->DestroyValue_InContainer(Buf);
+			FMemory::Free(Buf);
+		}
 	}
 
 	UGameplayStatics::ApplyPointDamage(HitActor, DamageAmount, ShotDir, Hit, InstigatorCtrl, Char, nullptr);
@@ -1358,13 +1393,23 @@ bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResu
 	const bool bIsDeadNow = IsActorAlreadyDead(HitActor);
 	if (!bWasDeadBefore && bIsDeadNow)
 	{
-		if (Char)
+		if (IsValid(Char))
 		{
 			if (UFunction* CreditFn = Char->FindFunction(FName("TW Credit")))
 			{
-				TArray<uint8> CreditParams;
-				CreditParams.SetNumZeroed(CreditFn->ParmsSize);
-				Char->ProcessEvent(CreditFn, CreditParams.GetData());
+				if (CreditFn->ParmsSize == 0)
+				{
+					Char->ProcessEvent(CreditFn, nullptr);
+				}
+				else
+				{
+					void* Buf = FMemory::Malloc(CreditFn->ParmsSize, FMath::Max<uint32>(16, CreditFn->GetMinAlignment()));
+					FMemory::Memzero(Buf, CreditFn->ParmsSize);
+					for (TFieldIterator<FProperty> It(CreditFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->InitializeValue_InContainer(Buf);
+					Char->ProcessEvent(CreditFn, Buf);
+					for (TFieldIterator<FProperty> It(CreditFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->DestroyValue_InContainer(Buf);
+					FMemory::Free(Buf);
+				}
 			}
 		}
 		return true;
@@ -1375,16 +1420,26 @@ bool UTreeTacticalComponent::ApplyDamageToActor(AActor* HitActor, const FHitResu
 void UTreeTacticalComponent::NotifyPlayerControllerHitmarker(bool bCritical)
 {
 	APlayerController* PC = CachedPC.Get();
-	if (!PC) return;
+	if (!IsValid(PC)) return;
 	if (UFunction* FlashFn = PC->FindFunction(FName("FlashHitmarker")))
 	{
-		TArray<uint8> Params;
-		Params.SetNumZeroed(FlashFn->ParmsSize);
-		for (TFieldIterator<FBoolProperty> It(FlashFn); It; ++It)
+		if (FlashFn->ParmsSize == 0)
 		{
-			It->SetPropertyValue_InContainer(Params.GetData(), bCritical);
+			PC->ProcessEvent(FlashFn, nullptr);
 		}
-		PC->ProcessEvent(FlashFn, Params.GetData());
+		else
+		{
+			void* Buf = FMemory::Malloc(FlashFn->ParmsSize, FMath::Max<uint32>(16, FlashFn->GetMinAlignment()));
+			FMemory::Memzero(Buf, FlashFn->ParmsSize);
+			for (TFieldIterator<FProperty> It(FlashFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->InitializeValue_InContainer(Buf);
+			for (TFieldIterator<FBoolProperty> It(FlashFn); It && (It->PropertyFlags & CPF_Parm); ++It)
+			{
+				It->SetPropertyValue_InContainer(Buf, bCritical);
+			}
+			PC->ProcessEvent(FlashFn, Buf);
+			for (TFieldIterator<FProperty> It(FlashFn); It && (It->PropertyFlags & CPF_Parm); ++It) It->DestroyValue_InContainer(Buf);
+			FMemory::Free(Buf);
+		}
 	}
 }
 
